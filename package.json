@@ -27,6 +27,7 @@
     "files": [
       "electron.cjs",
       "preload.js",
+      "js/link-browser-preload.cjs",
       "index.html",
       "styles.css",
       "js/**/*",

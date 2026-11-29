@@ -14,6 +14,26 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div class="intro-splash" id="introSplash" role="presentation">
+    <div class="intro-backdrop">
+      <div class="intro-vignette"></div>
+    </div>
+    <div class="intro-brand" id="introBrand">
+      <div class="intro-brand-inner" id="introBrandInner">
+        <div class="intro-logo-wrap" id="introLogoWrap">
+          <img class="intro-logo" src="assets/logo.png" alt="" width="112" height="112" draggable="false" />
+        </div>
+        <div class="intro-title" id="introTitle">
+          <span class="intro-title-ghost" aria-hidden="true">CTRLServers</span>
+          <span class="intro-title-live">
+            <span class="intro-typed" id="introTyped"></span>
+            <span class="intro-caret" id="introCaret"></span>
+          </span>
+        </div>
+      </div>
+    </div>
+    <button class="intro-skip" id="introSkip" type="button" data-i18n="intro.skip">Skip intro</button>
+  </div>
   <div class="titlebar" id="titlebar">
     <div class="titlebar-drag"></div>
     <div class="titlebar-controls">
@@ -40,10 +60,10 @@
   <div class="app">
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
-        <div class="logo">
+        <a href="#dashboard" class="logo" id="dashboardLogo" aria-label="Go to Dashboard">
           <img src="assets/logo.png" alt="CTRLServers" width="28" height="28" style="border-radius:8px;object-fit:cover" />
           <span class="logo-text">CTRLServers</span>
-        </div>
+        </a>
         <button class="sidebar-collapse-btn" id="sidebarCollapseBtn" title="Collapse sidebar" data-i18n-title="sidebar.collapse">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
         </button>
@@ -549,6 +569,9 @@
             <span class="window-titlebar-icon" id="windowTitleIcon"></span>
             <span class="window-titlebar-text" id="windowTitleText"></span>
             <div class="window-controls">
+              <button class="window-btn window-console-popout" id="windowConsolePopout" type="button" title="Move console to a separate window" data-i18n-title="console.popout" aria-label="Move console to a separate window" onclick="App.openconsoleinwindow()">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="14" height="13" rx="2"/><path d="M10 20h8a3 3 0 0 0 3-3V9"/><path d="M14 4h6v6"/><path d="m20 4-8 8"/></svg>
+              </button>
               <button class="window-btn" id="windowMinimizeBtn" title="Minimize" data-i18n-title="titlebar.minimize">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
               </button>
@@ -560,6 +583,29 @@
 
           <div class="server-page" id="serverPage">
             <div id="calagopus-installation" class="calagopus-installation" role="status" hidden></div>
+            <section class="link-browser-page" id="linkBrowserPage" aria-label="Integrated browser" style="display:none;">
+              <div class="link-browser-toolbar" role="toolbar" aria-label="Browser controls">
+                <div class="link-browser-nav">
+                  <button class="link-browser-btn" id="linkBrowserBack" type="button" title="Back" aria-label="Back">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                  </button>
+                  <button class="link-browser-btn" id="linkBrowserReload" type="button" title="Reload" aria-label="Reload">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                  </button>
+                  <button class="link-browser-btn" id="linkBrowserForward" type="button" title="Forward" aria-label="Forward">
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                  </button>
+                </div>
+                <form class="link-browser-address-form" id="linkBrowserAddressForm">
+                  <svg class="link-browser-address-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                  <input class="link-browser-address" id="linkBrowserAddress" type="text" inputmode="url" autocomplete="url" spellcheck="false" aria-label="Website address" />
+                  <span class="link-browser-loading" id="linkBrowserLoading" aria-hidden="true"></span>
+                </form>
+              </div>
+              <div class="link-browser-viewport" id="linkBrowserViewport">
+                <div class="link-browser-fallback" id="linkBrowserFallback">Opening website…</div>
+              </div>
+            </section>
             <div class="server-page-tab" id="tabConsole">
               <div class="console-layout">
                 <div class="console-container">
@@ -966,6 +1012,11 @@
       </button>
       <div class="taskbar-sep"></div>
       <div class="taskbar-items" id="taskbarItems"></div>
+      <div class="taskbar-server-count" role="group" data-i18n-aria-label="taskbar.resources.servers" data-i18n-title="taskbar.resources.servers">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.01M7 17h.01M11 7h6m-6 10h6"/></svg>
+        <span data-i18n="taskbar.resources.servers">Servers</span>
+        <strong id="openServerCount">0</strong>
+      </div>
     </div>
     </div>
   </div>
@@ -1001,18 +1052,47 @@
   </div>
 
   <div class="lockscreen-overlay" id="lockScreenOverlay" style="display:none">
-    <div class="lockscreen-card">
-      <div class="lockscreen-icon">
-        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-          <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-        </svg>
+    <div class="lockscreen-ambient" aria-hidden="true">
+      <span class="lockscreen-glow lockscreen-glow-one"></span>
+      <span class="lockscreen-glow lockscreen-glow-two"></span>
+      <img class="lockscreen-watermark" src="assets/logo.png" alt="" />
+    </div>
+    <div class="lockscreen-shell">
+      <div class="lockscreen-topbar">
+        <div class="lockscreen-brand">
+          <img src="assets/logo.png" alt="" width="26" height="26" />
+          <span>CTRLServers</span>
+        </div>
       </div>
-      <h2 class="lockscreen-title">CTRLServers</h2>
-      <p class="lockscreen-subtitle">Enter your passcode to unlock</p>
-      <input type="password" class="lockscreen-input" id="lockScreenInput" placeholder="Passcode" autocomplete="off" />
-      <p class="lockscreen-error" id="lockScreenError"></p>
-      <button class="btn btn-primary lockscreen-btn" id="lockScreenBtn" onclick="LockScreen.submit()">Unlock</button>
+      <div class="lockscreen-card" id="lockScreenCard">
+        <div class="lockscreen-emblem">
+          <span class="lockscreen-emblem-glow"></span>
+          <img src="assets/logo.png" alt="CTRLServers" width="76" height="76" />
+          <span class="lockscreen-emblem-badge">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </span>
+        </div>
+        <div class="lockscreen-copy">
+          <h2 class="lockscreen-title" data-i18n="lock.welcome">Welcome back</h2>
+          <p class="lockscreen-subtitle" data-i18n="lock.subtitle">Enter your passcode to unlock CTRLServers</p>
+        </div>
+        <div class="lockscreen-field">
+          <span class="lockscreen-field-icon">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+          </span>
+          <input type="password" class="lockscreen-input" id="lockScreenInput" placeholder="Passcode" autocomplete="off" spellcheck="false" data-i18n-placeholder="lock.placeholder" />
+          <button type="button" class="lockscreen-reveal" id="lockScreenReveal" title="Show passcode" aria-label="Show passcode" aria-pressed="false">
+            <svg class="lockscreen-eye" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            <svg class="lockscreen-eye-off" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          </button>
+        </div>
+        <p class="lockscreen-error" id="lockScreenError"></p>
+        <p class="lockscreen-caps" id="lockScreenCaps" aria-live="polite" data-i18n="lock.caps">Caps Lock is on</p>
+        <button class="btn btn-primary lockscreen-btn" id="lockScreenBtn" onclick="LockScreen.submit()">
+          <span data-i18n="lock.unlock">Unlock</span>
+          <kbd>↵</kbd>
+        </button>
+      </div>
     </div>
   </div>
 
@@ -1145,6 +1225,9 @@
   <script src="js/cardmanager.js"></script>
   <script src="js/pluginloader.js"></script>
   <script src="js/accept-servers.js"></script>
+  <script src="js/intro.js"></script>
+  <script src="js/linkbrowser.js"></script>
+  <script src="js/snowfall.js"></script>
   <script src="js/app.js"></script>
   <script>
     document.getElementById('titlebarMinimize').addEventListener('click', () => window.electronAPI.winminimize());
@@ -1152,5 +1235,6 @@
     document.getElementById('titlebarClose').addEventListener('click', () => window.electronAPI.winclose());
     document.addEventListener('keydown', (e) => { if (e.key === 'F12') window.electronAPI.toggledevtools(); });
   </script>
+  <canvas class="snowfall-canvas" id="snowfallCanvas" aria-hidden="true"></canvas>
 </body>
 </html>

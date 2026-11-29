@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, Notification, Tray, Menu, dialog, safeStorage } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, shell, Notification, Tray, Menu, dialog, safeStorage } = require('electron');
 const path = require('path');
 const WebSocket = require('ws');
 const { Client } = require('ssh2');
@@ -7,7 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const { PERMISSION_DEFINITIONS, defaultpermissions, permissionfortool } = require('./mcp/permissions.cjs');
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const GITHUB_REPO = 'CTRLServers/app';
 app.setAppUserModelId('com.ctrlservers.app');
 
@@ -23,6 +23,12 @@ if (isPortable) {
 
 const CUSTOM_LOCALES_DIR = path.join(APP_BASE_DIR, 'custom-locales');
 const CUSTOM_LOCALES_TXT = path.join(CUSTOM_LOCALES_DIR, 'custom-locales.txt');
+let customLocaleDiagnostics = [];
+
+function sendcustomlocalediagnostics() {
+  if (!customLocaleDiagnostics.length || !mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents.isDevToolsOpened()) return;
+  mainWindow.webContents.send('custom-locales-diagnostics', customLocaleDiagnostics);
+}
 
 const CUSTOM_LOCALES_TXT_CONTENT = `Custom locales
 ==============
@@ -82,6 +88,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    try { appPasscodeAuthorized = !loadSecretStore().appPasscode; } catch (e) { appPasscodeAuthorized = false; }
     app.setAsDefaultProtocolClient('ctrlservers');
     ensurecustomlocalesdir();
     createwindow();
@@ -211,7 +218,158 @@ const crypto = require('crypto');
 const LEGACY_ALGO = 'aes-256-gcm';
 const LEGACY_KEY_FILE = path.join(app.getPath('userData'), '.ctrlservers_masterkey');
 const SECRET_STORE_FILE = path.join(app.getPath('userData'), 'ctrlservers-secrets.v1.bin');
+const AUTH_FAILURES_FILE = path.join(app.getPath('userData'), 'ctrlservers-auth-state.v1.json');
 let secretStore = null;
+let authFailureState = null;
+let appPasscodeAuthorized = false;
+const unlockedServerVaults = new Map();
+const activeServerRequests = new Map();
+const SERVER_VAULT_TTL = 60 * 60 * 1000;
+const AUTH_FAILURE_LIMIT = 5;
+const AUTH_LOCKOUT_BASE = 30 * 1000;
+const AUTH_LOCKOUT_MAX = 15 * 60 * 1000;
+
+function loadAuthFailureState(store) {
+  if (authFailureState) return authFailureState;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(AUTH_FAILURES_FILE, 'utf8'));
+    authFailureState = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      authFailureState = { 'app-passcode': { failures: AUTH_FAILURE_LIMIT, lockedUntil: Date.now() + AUTH_LOCKOUT_MAX } };
+      persistAuthFailureState();
+      return authFailureState;
+    }
+    authFailureState = { ...(store?.authFailures || {}) };
+    if (Object.keys(authFailureState).length) persistAuthFailureState();
+  }
+  return authFailureState;
+}
+
+function persistAuthFailureState() {
+  fs.mkdirSync(path.dirname(AUTH_FAILURES_FILE), { recursive: true });
+  const temp = AUTH_FAILURES_FILE + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(authFailureState || {}), { mode: 0o600 });
+  fs.renameSync(temp, AUTH_FAILURES_FILE);
+  try { fs.chmodSync(AUTH_FAILURES_FILE, 0o600); } catch (e) {}
+}
+
+function authLockRemaining(store, scope) {
+  const state = loadAuthFailureState(store)[scope];
+  return Math.max(0, Number(state?.lockedUntil || 0) - Date.now());
+}
+
+function recordAuthFailure(store, scope) {
+  const failures = loadAuthFailureState(store);
+  const state = failures[scope] || { failures: 0, lockedUntil: 0 };
+  state.failures = Math.max(0, Number(state.failures) || 0) + 1;
+  if (state.failures >= AUTH_FAILURE_LIMIT) {
+    const exponent = Math.min(state.failures - AUTH_FAILURE_LIMIT, 10);
+    state.lockedUntil = Date.now() + Math.min(AUTH_LOCKOUT_BASE * (2 ** exponent), AUTH_LOCKOUT_MAX);
+  }
+  failures[scope] = state;
+  persistAuthFailureState();
+  return authLockRemaining(null, scope);
+}
+
+function clearAuthFailures(store, scope) {
+  const failures = loadAuthFailureState(store);
+  if (!failures[scope]) return;
+  delete failures[scope];
+  persistAuthFailureState();
+}
+
+function authError(code, retryAfterMs = 0) {
+  return new Error(retryAfterMs > 0 ? `AUTH_RATE_LIMIT:${Math.ceil(retryAfterMs / 1000)}` : code);
+}
+
+function clearServerLinkSession(secretId) {
+  for (const [serverKey, view] of linkBrowserViews) {
+    if (serverKey !== secretId) continue;
+    detachLinkBrowser(view);
+    try { view.webContents.stop(); } catch (e) {}
+    try { view.webContents.loadURL('about:blank').finally(() => view.webContents.session.clearStorageData()); } catch (e) {}
+    if (linkBrowserServerKey === secretId) linkBrowserServerKey = null;
+  }
+}
+
+function deriveServerVaultKey(password, salt) {
+  return crypto.scryptSync(String(password), salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+}
+
+function encryptServerVault(payload, password, salt = crypto.randomBytes(16)) {
+  const key = deriveServerVaultKey(password, salt);
+  try { return encryptServerVaultWithKey(payload, key, salt); }
+  finally { key.fill(0); }
+}
+
+function encryptServerVaultWithKey(payload, key, salt) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  return { version: 1, kdf: 'scrypt-32768-8-1', salt: salt.toString('base64'), iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
+}
+
+function decryptServerVault(envelope, password) {
+  if (!envelope || envelope.version !== 1 || envelope.kdf !== 'scrypt-32768-8-1') throw new Error('Unsupported server lock data.');
+  const salt = Buffer.from(envelope.salt, 'base64');
+  const key = deriveServerVaultKey(password, salt);
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(envelope.iv, 'base64'));
+    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+    const clear = Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]);
+    return { payload: JSON.parse(clear.toString('utf8')), key };
+  } catch (error) {
+    key.fill(0);
+    throw error;
+  }
+}
+
+function getUnlockedServer(secretId) {
+  const entry = unlockedServerVaults.get(String(secretId || ''));
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    expireServerVault(secretId);
+    return null;
+  }
+  return entry;
+}
+
+function trackServerRequest(secretId, controller) {
+  if (!secretId) return () => {};
+  if (!activeServerRequests.has(secretId)) activeServerRequests.set(secretId, new Set());
+  activeServerRequests.get(secretId).add(controller);
+  return () => {
+    const active = activeServerRequests.get(secretId);
+    active?.delete(controller);
+    if (active?.size === 0) activeServerRequests.delete(secretId);
+  };
+}
+
+function expireServerVault(secretId) {
+  const id = String(secretId || '');
+  const entry = unlockedServerVaults.get(id);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  entry.key.fill(0);
+  unlockedServerVaults.delete(id);
+  for (const [requestId, pending] of pendingLinkBrowserConsents) {
+    if (pending.serverKey !== id) continue;
+    pendingLinkBrowserConsents.delete(requestId);
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('link-browser-consent-cancel', requestId);
+  }
+  for (const controller of activeServerRequests.get(id) || []) controller.abort();
+  activeServerRequests.delete(id);
+  for (const [sshId, connection] of sshConnections) {
+    if (connection.secretId !== id) continue;
+    try { connection.stream?.end(); } catch (e) {}
+    try { connection.conn?.end(); } catch (e) {}
+    sshConnections.delete(sshId);
+    if (connection.win && !connection.win.isDestroyed()) connection.win.webContents.send('ssh-close', sshId, 'Server locked');
+  }
+  clearServerLinkSession(id);
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('server-vault-expired', id);
+}
 
 function requireSafeStorage() {
   if (!safeStorage.isEncryptionAvailable()) {
@@ -227,12 +385,15 @@ function loadSecretStore() {
     secretStore = JSON.parse(safeStorage.decryptString(encrypted));
   } catch (error) {
     if (error && error.code !== 'ENOENT') throw new Error('Unable to open the secure credential store.');
-    secretStore = { version: 1, servers: {}, keychain: {}, sftp: {}, tokens: {}, mcplugin: {}, endpoints: {}, origins: {}, mcpluginOrigins: {}, hosts: {} };
+    secretStore = { version: 1, servers: {}, keychain: {}, sftp: {}, tokens: {}, mcplugin: {}, endpoints: {}, origins: {}, mcpluginOrigins: {}, hosts: {}, browserCredentials: {}, lockedServers: {} };
   }
   secretStore.endpoints ||= {};
   secretStore.origins ||= {};
   secretStore.mcpluginOrigins ||= {};
   secretStore.hosts ||= {};
+  secretStore.browserCredentials ||= {};
+  secretStore.lockedServers ||= {};
+  secretStore.authFailures ||= {};
   return secretStore;
 }
 
@@ -320,8 +481,11 @@ function mergeStoredSshSecret(config) {
   const matchedServerId = !copy.secretId && Object.entries(store.endpoints || {}).find(([, endpoint]) =>
     endpoint.host === copy.host && endpoint.port === String(copy.port || 22) && endpoint.username === (copy.username || 'root'))?.[0];
   if (!copy.secretId && matchedServerId) copy.secretId = matchedServerId;
-  const secret = (copy.secretId || matchedServerId) && (store.servers[copy.secretId || matchedServerId] || store.sftp[copy.secretId || matchedServerId]);
-  const keySecret = copy.keySecretId && store.keychain[copy.keySecretId];
+  const serverId = copy.secretId || matchedServerId;
+  const vault = getUnlockedServer(serverId);
+  if (store.lockedServers[serverId] && !vault) throw new Error('This server is locked. Unlock it to continue.');
+  const secret = vault?.payload.secret || (serverId && (store.servers[serverId] || store.sftp[serverId]));
+  const keySecret = vault?.payload.keySecret || (copy.keySecretId && store.keychain[copy.keySecretId]);
   if (keySecret?.privateKey) {
     copy.authType = 'privateKey';
     copy.privateKey = keySecret.privateKey;
@@ -341,7 +505,9 @@ function mergeStoredSshSecret(config) {
 }
 
 function injectStoredSudoPassword(command, config) {
-  const secret = config?.secretId && loadSecretStore().servers[config.secretId];
+  const vault = config?.secretId && getUnlockedServer(config.secretId);
+  if (config?.secretId && loadSecretStore().lockedServers[config.secretId] && !vault) throw new Error('This server is locked. Unlock it to continue.');
+  const secret = vault?.payload.secret || (config?.secretId && loadSecretStore().servers[config.secretId]);
   if (!secret?.password || typeof command !== 'string') return command;
   const quoted = secret.password.replace(/'/g, "'\\''");
   return command.replace(/^printf '%s\\n' '' \| /, `printf '%s\\n' '${quoted}' | `);
@@ -699,10 +865,21 @@ ipcMain.handle('host-keys-clear', async () => {
 
 ipcMain.handle('secure-store-migrate', async (event, legacy = {}) => {
   const store = loadSecretStore();
+  const legacyPasscode = legacy.appPasscode;
+  if (!store.appPasscode && legacyPasscode?.enabled === true && /^[a-f0-9]{64}$/i.test(String(legacyPasscode.hash || '')) && /^[a-f0-9]{32}$/i.test(String(legacyPasscode.salt || ''))) {
+    store.appPasscode = { hash: legacyPasscode.hash.toLowerCase(), salt: legacyPasscode.salt.toLowerCase() };
+    appPasscodeAuthorized = false;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.isDevToolsOpened()) mainWindow.webContents.closeDevTools();
+  }
   const keychain = Array.isArray(legacy.keychain) ? legacy.keychain.map(key => sanitizeKey(key, store)).filter(Boolean) : [];
   const servers = Array.isArray(legacy.servers) ? legacy.servers.map(server => {
     const copy = { ...server };
     if (Number.isInteger(copy.keyIndex) && keychain[copy.keyIndex]?.secretId) copy.keySecretId = keychain[copy.keyIndex].secretId;
+    if (store.lockedServers[copy.secretId]) {
+      const active = getUnlockedServer(copy.secretId);
+      if (active) return { ...active.payload.server, locked: false, vaultProtected: true };
+      return { id: copy.secretId, secretId: copy.secretId, name: 'Locked server', type: 'Locked', locked: true, vaultProtected: true };
+    }
     return sanitizeServer(copy, store);
   }).filter(Boolean) : [];
   const sftp = Array.isArray(legacy.sftp) ? legacy.sftp.map(connection => sanitizeSftp(connection, store)).filter(Boolean) : [];
@@ -718,22 +895,356 @@ ipcMain.handle('secure-store-migrate', async (event, legacy = {}) => {
 });
 
 ipcMain.handle('secure-store-clear', async () => {
-  secretStore = { version: 1, servers: {}, keychain: {}, sftp: {}, tokens: {}, mcplugin: {}, endpoints: {}, origins: {}, mcpluginOrigins: {}, hosts: {} };
+  for (const id of unlockedServerVaults.keys()) expireServerVault(id);
+  const previous = loadSecretStore();
+  secretStore = { version: 1, servers: {}, keychain: {}, sftp: {}, tokens: {}, mcplugin: {}, endpoints: {}, origins: {}, mcpluginOrigins: {}, hosts: {}, browserCredentials: {}, lockedServers: {}, appPasscode: previous.appPasscode || null, authFailures: previous.authFailures || {} };
   saveSecretStore();
   syncknownhostsfile();
   return true;
 });
 
+ipcMain.handle('secure-store-set-app-passcode', async (event, hash, salt) => {
+  if (!isMainRenderer(event) || typeof hash !== 'string' || !/^[a-f0-9]{64}$/i.test(hash) || typeof salt !== 'string' || !/^[a-f0-9]{32}$/i.test(salt)) throw new Error('Invalid application passcode data.');
+  const store = loadSecretStore();
+  if (store.appPasscode && !appPasscodeAuthorized) throw new Error('Unlock the application before changing its passcode.');
+  store.appPasscode = { hash: hash.toLowerCase(), salt: salt.toLowerCase() };
+  clearAuthFailures(store, 'app-passcode');
+  appPasscodeAuthorized = true;
+  saveSecretStore();
+  return true;
+});
+
+ipcMain.handle('secure-store-remove-app-passcode', async (event) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized application passcode request.');
+  const store = loadSecretStore();
+  if (store.appPasscode && !appPasscodeAuthorized) throw new Error('Unlock the application before removing its passcode.');
+  delete store.appPasscode;
+  clearAuthFailures(store, 'app-passcode');
+  appPasscodeAuthorized = true;
+  saveSecretStore();
+  return true;
+});
+
+ipcMain.handle('secure-store-verify-app-passcode', async (event, passcode, legacyHash, legacySalt) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized application passcode request.');
+  const store = loadSecretStore();
+  const remaining = authLockRemaining(store, 'app-passcode');
+  if (remaining > 0) return { ok: false, retryAfterMs: remaining };
+  if (!store.appPasscode && typeof legacyHash === 'string' && /^[a-f0-9]{64}$/i.test(legacyHash) && typeof legacySalt === 'string' && /^[a-f0-9]{32}$/i.test(legacySalt)) {
+    store.appPasscode = { hash: legacyHash.toLowerCase(), salt: legacySalt.toLowerCase() };
+    saveSecretStore();
+  }
+  const verifier = store.appPasscode;
+  if (!verifier || typeof passcode !== 'string') return { ok: false, retryAfterMs: recordAuthFailure(store, 'app-passcode') };
+  const actual = crypto.createHash('sha256').update(verifier.salt + passcode, 'utf8').digest();
+  const expected = Buffer.from(verifier.hash, 'hex');
+  const matches = expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
+  if (!matches) return { ok: false, retryAfterMs: recordAuthFailure(store, 'app-passcode') };
+  clearAuthFailures(store, 'app-passcode');
+  appPasscodeAuthorized = true;
+  return { ok: true, retryAfterMs: 0 };
+});
+
+ipcMain.handle('secure-store-app-passcode-state', async (event) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized application passcode request.');
+  const store = loadSecretStore();
+  return { enabled: Boolean(store.appPasscode), authorized: appPasscodeAuthorized, retryAfterMs: authLockRemaining(store, 'app-passcode') };
+});
+
+ipcMain.handle('secure-store-lock-app', async (event) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized application lock request.');
+  if (!loadSecretStore().appPasscode) return false;
+  appPasscodeAuthorized = false;
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.isDevToolsOpened()) mainWindow.webContents.closeDevTools();
+  if (isMainRenderer(event)) {
+    for (const [id, win] of consoleWindows) {
+      if (win.isDestroyed()) consoleWindows.delete(id);
+      else win.close();
+    }
+  }
+  return true;
+});
+
 ipcMain.handle('secure-store-save-servers', async (event, servers) => {
   const store = loadSecretStore();
-  const result = Array.isArray(servers) ? servers.map(server => sanitizeServer(server, store)).filter(Boolean) : [];
+  const result = Array.isArray(servers) ? servers.map(server => {
+    const id = server?.secretId;
+    if (store.lockedServers[id] && !getUnlockedServer(id)) return { id: id || server.id, secretId: id, name: 'Locked server', type: 'Locked', locked: true, vaultProtected: true };
+    const unlocked = getUnlockedServer(id);
+    if (unlocked) {
+      const secret = { ...(unlocked.payload.secret || {}) };
+      for (const field of ['apiKey', 'client_secret', 'password', 'privateKey', 'passphrase']) {
+        if (typeof server[field] === 'string' && server[field] && server[field] !== 'safeStorage') secret[field] = server[field];
+      }
+      unlocked.payload.secret = secret;
+      const clean = sanitizeServer(server, { servers: {}, endpoints: {}, origins: {} });
+      unlocked.payload.server = clean;
+      store.lockedServers[id] = encryptServerVaultWithKey(unlocked.payload, unlocked.key, Buffer.from(store.lockedServers[id].salt, 'base64'));
+      return clean;
+    }
+    return sanitizeServer(server, store);
+  }).filter(Boolean) : [];
   saveSecretStore();
   return result;
 });
 
+ipcMain.handle('secure-store-lock-servers', async (event, targets, allServers) => {
+  if (!isMainRenderer(event) || !Array.isArray(targets) || !targets.length) throw new Error('Invalid server-lock request.');
+  const store = loadSecretStore();
+  const targetIds = new Set(targets.map(item => item?.server?.secretId).filter(Boolean));
+  if (targetIds.size !== targets.length) throw new Error('A server is missing from the lock request.');
+  for (const item of targets) {
+    if (typeof item.password !== 'string' || item.password.length < 7) throw new Error('Use a password with at least 7 characters.');
+  }
+  const keyIds = new Set(targets.map(item => item.server.keySecretId).filter(Boolean));
+  for (const keyId of keyIds) {
+    const dependents = (Array.isArray(allServers) ? allServers : []).filter(server => server?.keySecretId === keyId && server.type === 'VPS/VDS' && !store.lockedServers[server.secretId]);
+    if (dependents.some(server => !targetIds.has(server.secretId))) throw new Error('Add a password to every server that uses this SSH key.');
+  }
+  const locked = [];
+  for (const item of targets) {
+    const server = item.server;
+    const id = server.secretId;
+    if (store.lockedServers[id]) throw new Error('One of these servers is already locked.');
+    const active = getUnlockedServer(id);
+    const cleanServer = active?.payload.server || sanitizeServer(server, { servers: {}, endpoints: {}, origins: {} });
+    const secret = active?.payload.secret || store.servers[id] || {};
+    const keySecret = active?.payload.keySecret || (server.keySecretId && store.keychain[server.keySecretId]) || null;
+    let origin = '';
+    try {
+      const originValue = cleanServer.type === 'Link' ? normalizeLinkBrowserUrl(cleanServer.host || '') : (cleanServer.panelUrl || cleanServer.panel_url || '');
+      origin = new URL(originValue).origin;
+    } catch (e) {}
+    const browserCredentials = active?.payload.browserCredentials || (origin && store.browserCredentials[origin]) || null;
+    const metadata = { ...cleanServer };
+    for (const field of ['apiKey', 'client_secret', 'password', 'privateKey', 'passphrase']) delete metadata[field];
+    store.lockedServers[id] = { ...encryptServerVault({ server: metadata, secret, keySecret, keySecretId: server.keySecretId || '', browserCredentials, origin }, item.password), keyRef: server.keySecretId || '' };
+    delete store.servers[id];
+    delete store.endpoints[id];
+    delete store.origins[id];
+    clearServerLinkSession(id);
+    expireServerVault(id);
+    locked.push({ secretId: id, id: server.id || id, name: 'Locked server', type: 'Locked', locked: true, vaultProtected: true });
+  }
+  for (const keyId of keyIds) {
+    const remaining = (Array.isArray(allServers) ? allServers : []).some(server => server?.keySecretId === keyId && server.type === 'VPS/VDS' && !targetIds.has(server.secretId) && !store.lockedServers[server.secretId]);
+    const usedBySftp = Object.values(store.sftp || {}).some(connection => connection?.keySecretId === keyId);
+    if (!remaining && !usedBySftp) delete store.keychain[keyId];
+  }
+  for (const origin of new Set(targets.map(item => {
+    const server = item.server;
+    try { return server.type === 'Link' ? new URL(normalizeLinkBrowserUrl(server.host)).origin : ''; } catch (e) { return ''; }
+  }).filter(Boolean))) {
+    const retained = (Array.isArray(allServers) ? allServers : []).some(server => {
+      if (server.type !== 'Link' || targetIds.has(server.secretId) || store.lockedServers[server.secretId]) return false;
+      try { return new URL(normalizeLinkBrowserUrl(server.host)).origin === origin; } catch (e) { return false; }
+    });
+    if (!retained) delete store.browserCredentials[origin];
+  }
+  saveSecretStore();
+  return locked;
+});
+
+ipcMain.handle('secure-store-unlock-server', async (event, secretId, password) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized server-unlock request.');
+  const id = String(secretId || '');
+  const store = loadSecretStore();
+  const envelope = store.lockedServers[id];
+  if (!envelope) throw new Error('This server does not have a password lock.');
+  const authScope = `server:${id}`;
+  const lockedFor = authLockRemaining(store, authScope);
+  if (lockedFor > 0) throw authError('AUTH_PASSWORD_INCORRECT', lockedFor);
+  const active = getUnlockedServer(id);
+  if (active) return { server: { ...active.payload.server, locked: false, vaultProtected: true }, expiresAt: active.expiresAt };
+  let decrypted;
+  try { decrypted = decryptServerVault(envelope, password); }
+  catch (error) {
+    const retryAfterMs = recordAuthFailure(store, authScope);
+    throw authError('AUTH_PASSWORD_INCORRECT', retryAfterMs);
+  }
+  clearAuthFailures(store, authScope);
+  const expiresAt = Date.now() + SERVER_VAULT_TTL;
+  const entry = { payload: decrypted.payload, key: decrypted.key, expiresAt, timer: null };
+  entry.timer = setTimeout(() => expireServerVault(id), SERVER_VAULT_TTL);
+  unlockedServerVaults.set(id, entry);
+  const server = { ...entry.payload.server, locked: false };
+  server.vaultProtected = true;
+  const s = entry.payload.secret || {};
+  if (s.apiKey) server.apiKey = 'safeStorage';
+  if (s.client_secret) server.client_secret = 'safeStorage';
+  if (s.password) server.hasPassword = true;
+  if (s.privateKey) server.hasPrivateKey = true;
+  return { server, expiresAt };
+});
+
+ipcMain.handle('secure-store-server-lock-states', async (event, ids) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized server-lock-state request.');
+  const store = loadSecretStore();
+  return Object.fromEntries((Array.isArray(ids) ? ids : []).map(id => [id, Boolean(store.lockedServers[id]) && !getUnlockedServer(id)]));
+});
+
+ipcMain.handle('secure-store-assert-server', async (event, secretId) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized server access.');
+  const id = String(secretId || '');
+  if (loadSecretStore().lockedServers[id] && !getUnlockedServer(id)) throw new Error('This server is locked. Unlock it to continue.');
+  return true;
+});
+
+ipcMain.handle('secure-store-relock-server', async (event, secretId) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized server-relock request.');
+  const id = String(secretId || '');
+  if (!loadSecretStore().lockedServers[id]) throw new Error('This server does not have a password lock.');
+  const hadActiveSession = unlockedServerVaults.has(id);
+  expireServerVault(id);
+  if (!hadActiveSession && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('server-vault-expired', id);
+  return true;
+});
+
+ipcMain.handle('secure-store-remove-server-lock', async (event, secretId, password) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized server-unlock request.');
+  const id = String(secretId || '');
+  const store = loadSecretStore();
+  const envelope = store.lockedServers[id];
+  if (!envelope) throw new Error('This server does not have a password lock.');
+  const authScope = `server:${id}`;
+  const lockedFor = authLockRemaining(store, authScope);
+  if (lockedFor > 0) throw authError('AUTH_PASSWORD_INCORRECT', lockedFor);
+
+  let decrypted;
+  try { decrypted = decryptServerVault(envelope, password); }
+  catch (error) {
+    const retryAfterMs = recordAuthFailure(store, authScope);
+    throw authError('AUTH_PASSWORD_INCORRECT', retryAfterMs);
+  }
+  clearAuthFailures(store, authScope);
+
+  try {
+    const payload = decrypted.payload || {};
+    const serverData = { ...(payload.server || {}), secretId: id };
+    delete serverData.locked;
+    delete serverData.vaultProtected;
+
+    const restoreStore = { servers: { [id]: payload.secret || {} }, endpoints: {}, origins: {} };
+    const server = sanitizeServer(serverData, restoreStore);
+    if (restoreStore.servers[id]) store.servers[id] = restoreStore.servers[id];
+    if (restoreStore.endpoints[id]) store.endpoints[id] = restoreStore.endpoints[id];
+    if (restoreStore.origins[id]) store.origins[id] = restoreStore.origins[id];
+
+    const keySecretId = payload.keySecretId || envelope.keyRef || server.keySecretId;
+    if (keySecretId && payload.keySecret) {
+      store.keychain[keySecretId] = { ...(store.keychain[keySecretId] || {}), ...payload.keySecret };
+    }
+    const origin = payload.origin || store.origins[id];
+    if (origin && payload.browserCredentials) store.browserCredentials[origin] = payload.browserCredentials;
+
+    delete store.lockedServers[id];
+    const active = unlockedServerVaults.get(id);
+    if (active) {
+      clearTimeout(active.timer);
+      active.key.fill(0);
+      unlockedServerVaults.delete(id);
+    }
+    decrypted.key.fill(0);
+    saveSecretStore();
+    return server;
+  } catch (error) {
+    decrypted.key.fill(0);
+    throw error;
+  }
+});
+
+ipcMain.handle('secure-store-export-vault', async (event, secretId) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized server-vault export.');
+  const envelope = loadSecretStore().lockedServers[String(secretId || '')];
+  return envelope ? { ...envelope } : null;
+});
+
+ipcMain.handle('secure-store-import-vaults', async (event, vaults) => {
+  if (!isMainRenderer(event) || !Array.isArray(vaults)) throw new Error('Invalid server-vault import.');
+  const store = loadSecretStore();
+  for (const item of vaults) {
+    const id = String(item?.secretId || '');
+    const envelope = item?.envelope;
+    if (!id || id.length > 200 || !envelope || envelope.version !== 1 || envelope.kdf !== 'scrypt-32768-8-1') throw new Error('Invalid encrypted server data.');
+    for (const field of ['salt', 'iv', 'tag', 'data']) {
+      if (typeof envelope[field] !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(envelope[field])) throw new Error('Invalid encrypted server data.');
+    }
+    if (Buffer.from(envelope.salt, 'base64').length !== 16 || Buffer.from(envelope.iv, 'base64').length !== 12 || Buffer.from(envelope.tag, 'base64').length !== 16 || Buffer.from(envelope.data, 'base64').length > 10 * 1024 * 1024) throw new Error('Invalid encrypted server data.');
+    expireServerVault(id);
+    clearServerLinkSession(id);
+    store.lockedServers[id] = { ...envelope, keyRef: String(envelope.keyRef || '') };
+    clearAuthFailures(store, `server:${id}`);
+    delete store.servers[id];
+    delete store.endpoints[id];
+    delete store.origins[id];
+  }
+  saveSecretStore();
+  return true;
+});
+
+ipcMain.handle('secure-store-delete-vaults', async (event, servers, remainingServers) => {
+  if (!isMainRenderer(event) || !Array.isArray(servers)) throw new Error('Unauthorized server-delete request.');
+  const store = loadSecretStore();
+  const keyIds = new Set();
+  for (const server of servers) {
+    if (!server?.secretId) continue;
+    const id = server.secretId;
+    if (server.keySecretId) keyIds.add(server.keySecretId);
+    const vault = store.lockedServers[id];
+    if (vault) {
+      if (vault.keyRef) keyIds.add(vault.keyRef);
+    }
+    const active = getUnlockedServer(id);
+    if (active?.payload.keySecretId) keyIds.add(active.payload.keySecretId);
+    expireServerVault(id);
+    clearServerLinkSession(id);
+    delete store.lockedServers[id];
+    clearAuthFailures(store, `server:${id}`);
+    delete store.servers[id];
+    delete store.endpoints[id];
+    delete store.origins[id];
+    if (server.type === 'Link') {
+      try {
+        const origin = new URL(normalizeLinkBrowserUrl(server.host || '')).origin;
+        const shared = (Array.isArray(remainingServers) ? remainingServers : []).some(other => {
+          if (other.type !== 'Link' || other.locked) return false;
+          try { return new URL(normalizeLinkBrowserUrl(other.host || '')).origin === origin; } catch (e) { return false; }
+        });
+        if (!shared) delete store.browserCredentials[origin];
+      } catch (e) {}
+    }
+  }
+  for (const keyId of keyIds) {
+    if (!keyId) continue;
+    const stillUsed = (Array.isArray(remainingServers) ? remainingServers : []).some(server => server?.keySecretId === keyId && server.type === 'VPS/VDS');
+    const usedBySftp = Object.values(store.sftp || {}).some(connection => connection?.keySecretId === keyId);
+    if (!stillUsed && !usedBySftp) delete store.keychain[keyId];
+  }
+  saveSecretStore();
+  return true;
+});
+
 ipcMain.handle('secure-store-save-keychain', async (event, keys) => {
   const store = loadSecretStore();
-  const result = Array.isArray(keys) ? keys.map(key => sanitizeKey(key, store)).filter(Boolean) : [];
+  const protectedIds = new Set(Object.values(store.lockedServers).map(vault => vault.keyRef).filter(Boolean));
+  const result = Array.isArray(keys) ? keys.map(key => {
+    const id = key?.secretId;
+    if (!protectedIds.has(id)) return sanitizeKey(key, store);
+    const dependentVaults = Object.entries(store.lockedServers).filter(([, vault]) => vault.keyRef === id);
+    const hasSecretMaterial = ['privateKey', 'passphrase'].some(field => typeof key[field] === 'string' && key[field] && key[field] !== 'safeStorage');
+    if (!hasSecretMaterial) return sanitizeKey(key, { keychain: {} });
+    if (dependentVaults.some(([serverId]) => !getUnlockedServer(serverId))) throw new Error('Unlock every server that uses this SSH key before editing it.');
+    for (const [serverId] of dependentVaults) {
+      const active = getUnlockedServer(serverId);
+      active.payload.keySecret = {
+        privateKey: typeof key.privateKey === 'string' ? key.privateKey : '',
+        passphrase: typeof key.passphrase === 'string' ? key.passphrase : ''
+      };
+      store.lockedServers[serverId] = { ...encryptServerVaultWithKey(active.payload, active.key, Buffer.from(store.lockedServers[serverId].salt, 'base64')), keyRef: id };
+    }
+    delete store.keychain[id];
+    return sanitizeKey(key, { keychain: {}, });
+  }).filter(Boolean) : [];
   saveSecretStore();
   return result;
 });
@@ -837,18 +1348,27 @@ ipcMain.handle('secure-mcplugin-request', async (event, id, url, options = {}) =
 });
 
 ipcMain.handle('puffer-authenticate', async (event, secretId, panelUrl, clientId) => {
-  const secret = loadSecretStore().servers[secretId];
+  const vault = getUnlockedServer(secretId);
+  if (loadSecretStore().lockedServers[secretId] && !vault) throw new Error('This server is locked. Unlock it to continue.');
+  const secret = vault?.payload.secret || loadSecretStore().servers[secretId];
   const parsed = new URL(String(panelUrl || ''));
   if (!secret?.client_secret || !clientId || !['http:', 'https:'].includes(parsed.protocol)) throw new Error('PufferPanel credentials are unavailable.');
-  if (parsed.origin !== loadSecretStore().origins[secretId]) throw new Error('The PufferPanel secret may only be used with its saved panel.');
-  const response = await fetch(`${parsed.toString().replace(/\/+$/, '')}/oauth2/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
-    body: new URLSearchParams({ client_id: clientId, client_secret: secret.client_secret, grant_type: 'client_credentials' }).toString(),
-  });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data.access_token) throw new Error(data.error_description || data.error || 'Authentication failed.');
-  return data;
+  const savedOrigin = vault?.payload.origin || loadSecretStore().origins[secretId];
+  if (parsed.origin !== savedOrigin) throw new Error('The PufferPanel secret may only be used with its saved panel.');
+  const controller = new AbortController();
+  const untrack = trackServerRequest(secretId, controller);
+  try {
+    const response = await fetch(`${parsed.toString().replace(/\/+$/, '')}/oauth2/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+      body: new URLSearchParams({ client_id: clientId, client_secret: secret.client_secret, grant_type: 'client_credentials' }).toString(),
+      signal: controller.signal,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.access_token) throw new Error(data.error_description || data.error || 'Authentication failed.');
+    if (loadSecretStore().lockedServers[secretId] && !getUnlockedServer(secretId)) throw new Error('This server is locked. Unlock it to continue.');
+    return data;
+  } finally { untrack(); }
 });
 
 ipcMain.handle('panel-request', async (event, url, options = {}) => {
@@ -880,14 +1400,18 @@ ipcMain.handle('panel-request', async (event, url, options = {}) => {
 ipcMain.handle('server-request', async (event, secretId, url, options = {}) => {
   const parsed = new URL(String(url || ''));
   if (!secretId || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) throw new Error('Invalid server request.');
-  if (parsed.origin !== loadSecretStore().origins[secretId]) throw new Error('The panel key may only be used with its saved panel.');
-  const secret = loadSecretStore().servers[secretId];
+  const vault = getUnlockedServer(secretId);
+  if (loadSecretStore().lockedServers[secretId] && !vault) throw new Error('This server is locked. Unlock it to continue.');
+  const savedOrigin = vault?.payload.origin || loadSecretStore().origins[secretId];
+  if (parsed.origin !== savedOrigin) throw new Error('The panel key may only be used with its saved panel.');
+  const secret = vault?.payload.secret || loadSecretStore().servers[secretId];
   if (!secret || !secret.apiKey) throw new Error('Server credentials are unavailable.');
   const headers = { ...(options.headers || {}) };
   delete headers.Authorization;
   delete headers.authorization;
   headers.Authorization = `Bearer ${secret.apiKey}`;
   const controller = new AbortController();
+  const untrack = trackServerRequest(secretId, controller);
   const timer = setTimeout(() => controller.abort(), 30000);
   try {
     const response = await fetch(parsed.href, {
@@ -902,6 +1426,7 @@ ipcMain.handle('server-request', async (event, secretId, url, options = {}) => {
     return { status: response.status, statustext: response.statusText, headers: Object.fromEntries(response.headers.entries()), body: buffer.toString('base64') };
   } finally {
     clearTimeout(timer);
+    untrack();
   }
 });
 
@@ -924,6 +1449,246 @@ let alertBreachStart = {};
 let alertCooldown = {};
 
 let mainWindow = null;
+const consoleWindows = new Map();
+let linkBrowserView = null;
+let linkBrowserServerKey = null;
+let linkBrowserBounds = null;
+const linkBrowserViews = new Map();
+const pendingLinkBrowserConsents = new Map();
+let linkBrowserConsentSequence = 0;
+
+function requestLinkBrowserConsent(kind, view, origin, credentials) {
+  if (!mainWindow || mainWindow.isDestroyed() || !view || view.webContents.isDestroyed()) return;
+  const id = `link-consent-${++linkBrowserConsentSequence}`;
+  const serverKey = [...linkBrowserViews.entries()].find(([, candidate]) => candidate === view)?.[0];
+  pendingLinkBrowserConsents.set(id, { kind, view, origin, credentials, serverKey });
+  mainWindow.webContents.send('link-browser-consent', { id, kind, host: new URL(origin).hostname });
+}
+
+function normalizeLinkBrowserUrl(value) {
+  const entered = String(value || '').trim();
+  if (!entered) throw new Error('Enter a website address.');
+  const candidate = /^[a-z][a-z\d+.-]*:/i.test(entered) ? entered : `https://${entered}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch (error) {
+    throw new Error('Enter a valid http or https address.');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Only http and https websites can be opened here.');
+  if (parsed.username || parsed.password) throw new Error('Remove login details from the website address.');
+  return parsed.href;
+}
+
+function linkBrowserOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    return ['http:', 'https:'].includes(parsed.protocol) ? parsed.origin : '';
+  } catch (error) {
+    return '';
+  }
+}
+
+function getLinkBrowserCredentials(url, serverKey) {
+  const origin = linkBrowserOrigin(url);
+  if (!origin) return null;
+  const vault = getUnlockedServer(serverKey);
+  if (loadSecretStore().lockedServers[serverKey]) return vault?.payload.origin === origin ? vault.payload.browserCredentials : null;
+  const saved = loadSecretStore().browserCredentials[origin];
+  return saved && typeof saved.password === 'string' ? saved : null;
+}
+
+function linkBrowserAttached(view = linkBrowserView) {
+  return Boolean(mainWindow && view && mainWindow.getBrowserViews().includes(view));
+}
+
+function attachLinkBrowser(view = linkBrowserView) {
+  if (!mainWindow || !view || !linkBrowserBounds || linkBrowserAttached(view)) return;
+  mainWindow.addBrowserView(view);
+  view.setBounds(linkBrowserBounds);
+  view.setAutoResize({ width: false, height: false, horizontal: false, vertical: false });
+}
+
+function detachLinkBrowser(view = linkBrowserView) {
+  if (linkBrowserAttached(view)) mainWindow.removeBrowserView(view);
+}
+
+function sendLinkBrowserState(view = linkBrowserView, serverKey = linkBrowserServerKey) {
+  if (!mainWindow || mainWindow.isDestroyed() || !view || !serverKey || view !== linkBrowserView || serverKey !== linkBrowserServerKey) return;
+  const contents = view.webContents;
+  mainWindow.webContents.send('link-browser-state', {
+    serverKey: linkBrowserServerKey,
+    url: contents.getURL(),
+    title: contents.getTitle(),
+    loading: contents.isLoading(),
+    canGoBack: contents.canGoBack(),
+    canGoForward: contents.canGoForward()
+  });
+}
+
+function getLinkBrowserView(serverKey) {
+  const existing = linkBrowserViews.get(serverKey);
+  if (existing && !existing.webContents.isDestroyed()) return existing;
+  const partitionId = crypto.createHash('sha256').update(serverKey).digest('hex').slice(0, 24);
+  const view = new BrowserView({
+    webPreferences: {
+      preload: path.join(__dirname, 'js', 'link-browser-preload.cjs'),
+      partition: `persist:ctrlservers-link-${partitionId}`,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  });
+  linkBrowserViews.set(serverKey, view);
+  const contents = view.webContents;
+  contents.setWindowOpenHandler(({ url }) => {
+    try {
+      contents.loadURL(normalizeLinkBrowserUrl(url));
+    } catch (error) {}
+    return { action: 'deny' };
+  });
+  contents.on('will-navigate', (event, url) => {
+    try { normalizeLinkBrowserUrl(url); } catch (error) { event.preventDefault(); }
+  });
+  contents.on('will-redirect', (event, url) => {
+    try { normalizeLinkBrowserUrl(url); } catch (error) { event.preventDefault(); }
+  });
+  ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading'].forEach(event => {
+    contents.on(event, () => sendLinkBrowserState(view, serverKey));
+  });
+  contents.on('dom-ready', () => {
+    const credentials = getLinkBrowserCredentials(contents.getURL(), serverKey);
+    if (credentials) contents.send('link-browser-autofill', credentials);
+    sendLinkBrowserState(view, serverKey);
+  });
+  contents.on('render-process-gone', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && view === linkBrowserView && serverKey === linkBrowserServerKey) {
+      mainWindow.webContents.send('link-browser-state', { serverKey, loading: false, error: 'The website stopped unexpectedly.' });
+    }
+  });
+  return view;
+}
+
+function isMainRenderer(event) {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents);
+}
+
+function isAppRenderer(event) {
+  if (isMainRenderer(event)) return true;
+  return [...consoleWindows.values()].some(win => !win.isDestroyed() && event.sender === win.webContents);
+}
+
+ipcMain.handle('link-browser-open', async (event, payload = {}) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized browser request.');
+  const url = normalizeLinkBrowserUrl(payload.url);
+  const serverKey = String(payload.serverKey || '');
+  if (!serverKey || serverKey.length > 200) throw new Error('Invalid Link server.');
+  if (loadSecretStore().lockedServers[serverKey] && !getUnlockedServer(serverKey)) throw new Error('This server is locked. Unlock it to continue.');
+  const previousView = linkBrowserView;
+  const view = getLinkBrowserView(serverKey);
+  if (previousView && previousView !== view) detachLinkBrowser(previousView);
+  linkBrowserView = view;
+  linkBrowserServerKey = serverKey;
+  if (linkBrowserBounds) attachLinkBrowser();
+  if (!view.webContents.getURL() || view.webContents.getURL() === 'about:blank') await view.webContents.loadURL(url);
+  sendLinkBrowserState();
+});
+
+ipcMain.handle('link-browser-show', async (event) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized browser request.');
+  if (!linkBrowserView || !linkBrowserServerKey || (loadSecretStore().lockedServers[linkBrowserServerKey] && !getUnlockedServer(linkBrowserServerKey))) throw new Error('This server is locked. Unlock it to continue.');
+  attachLinkBrowser();
+  sendLinkBrowserState();
+});
+
+ipcMain.handle('link-browser-hide', async (event) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized browser request.');
+  detachLinkBrowser();
+  linkBrowserServerKey = null;
+});
+
+ipcMain.handle('link-browser-suspend', async (event) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized browser request.');
+  detachLinkBrowser();
+});
+
+ipcMain.handle('link-browser-navigate', async (event, payload = {}) => {
+  if (!isMainRenderer(event) || !linkBrowserView || !linkBrowserServerKey) throw new Error('Browser is not open.');
+  if (loadSecretStore().lockedServers[linkBrowserServerKey] && !getUnlockedServer(linkBrowserServerKey)) throw new Error('This server is locked. Unlock it to continue.');
+  attachLinkBrowser();
+  const contents = linkBrowserView.webContents;
+  if (payload.action === 'back' && contents.canGoBack()) contents.goBack();
+  else if (payload.action === 'forward' && contents.canGoForward()) contents.goForward();
+  else if (payload.action === 'reload') contents.reload();
+  else if (payload.action === 'url') await contents.loadURL(normalizeLinkBrowserUrl(payload.url));
+  else if (!['back', 'forward', 'reload'].includes(payload.action)) throw new Error('Unknown browser action.');
+  sendLinkBrowserState();
+});
+
+ipcMain.on('link-browser-bounds', (event, bounds = {}) => {
+  if (!isMainRenderer(event)) return;
+  const content = mainWindow.getContentBounds();
+  const x = Math.max(0, Math.min(content.width, Math.round(Number(bounds.x)) || 0));
+  const y = Math.max(0, Math.min(content.height, Math.round(Number(bounds.y)) || 0));
+  const width = Math.max(1, Math.min(content.width - x, Math.round(Number(bounds.width)) || 1));
+  const height = Math.max(1, Math.min(content.height - y, Math.round(Number(bounds.height)) || 1));
+  linkBrowserBounds = { x, y, width, height };
+  if (linkBrowserView && linkBrowserServerKey) {
+    attachLinkBrowser();
+    linkBrowserView.setBounds(linkBrowserBounds);
+  }
+});
+
+ipcMain.on('link-browser-save-credentials', (event, values = {}) => {
+  const senderView = [...linkBrowserViews.entries()].find(([, view]) => view.webContents === event.sender);
+  if (!senderView) return;
+  const password = typeof values.password === 'string' ? values.password.slice(0, 4096) : '';
+  if (!password) return;
+  const requestedOrigin = linkBrowserOrigin(values.origin);
+  const vault = getUnlockedServer(senderView[0]);
+  if (loadSecretStore().lockedServers[senderView[0]] && !vault) return;
+  if (vault && vault.payload.origin !== requestedOrigin) return;
+  const frameOrigin = linkBrowserOrigin(event.senderFrame?.url);
+  const currentOrigin = linkBrowserOrigin(event.sender.getURL());
+  if (!requestedOrigin || (requestedOrigin !== frameOrigin && requestedOrigin !== currentOrigin)) return;
+  const username = typeof values.username === 'string' ? values.username.slice(0, 512) : '';
+  requestLinkBrowserConsent('save', senderView[1], requestedOrigin, { username, password });
+});
+
+ipcMain.on('link-browser-request-fill', (event, values = {}) => {
+  const senderView = [...linkBrowserViews.entries()].find(([, view]) => view.webContents === event.sender);
+  if (!senderView) return;
+  const requestedOrigin = linkBrowserOrigin(values.origin);
+  const currentOrigin = linkBrowserOrigin(event.sender.getURL());
+  if (!requestedOrigin || requestedOrigin !== currentOrigin) return;
+  const saved = getLinkBrowserCredentials(requestedOrigin, senderView[0]);
+  if (!saved) return;
+  requestLinkBrowserConsent('fill', senderView[1], requestedOrigin, saved);
+});
+
+ipcMain.on('link-browser-consent-response', (event, payload = {}) => {
+  if (!isMainRenderer(event)) return;
+  const pending = pendingLinkBrowserConsents.get(String(payload.id || ''));
+  if (!pending) return;
+  pendingLinkBrowserConsents.delete(String(payload.id));
+  if (!payload.accepted || !pending.view || pending.view.webContents.isDestroyed()) return;
+  const store = loadSecretStore();
+  const protectedServer = Boolean(store.lockedServers[pending.serverKey]);
+  const vault = protectedServer ? getUnlockedServer(pending.serverKey) : null;
+  if (protectedServer && (!vault || vault.payload.origin !== pending.origin)) return;
+  if (pending.kind === 'save') {
+    if (vault) {
+      vault.payload.browserCredentials = { ...pending.credentials, updatedAt: Date.now() };
+      store.lockedServers[pending.serverKey] = encryptServerVaultWithKey(vault.payload, vault.key, Buffer.from(store.lockedServers[pending.serverKey].salt, 'base64'));
+    } else {
+      store.browserCredentials[pending.origin] = { ...pending.credentials, updatedAt: Date.now() };
+    }
+    saveSecretStore();
+  } else if (pending.kind === 'fill') {
+    const credentials = vault ? vault.payload.browserCredentials : pending.credentials;
+    if (credentials) pending.view.webContents.send('link-browser-fill-approved', credentials);
+  }
+});
 let tray = null;
 let isQuitting = false;
 let pendingServerImports = [];
@@ -1200,6 +1965,7 @@ function createwindow() {
     width: 1200,
     height: 800,
     frame: false,
+    backgroundColor: '#050608',
     autoHideMenuBar: true,
     icon: path.join(__dirname, 'src', 'assets', 'logo.png'),
     webPreferences: {
@@ -1210,6 +1976,14 @@ function createwindow() {
   });
   mainWindow.setMenu(null);
   mainWindow.maximize();
+  mainWindow.webContents.on('devtools-opened', () => {
+    try {
+      if (!appPasscodeAuthorized && loadSecretStore().appPasscode) mainWindow?.webContents.closeDevTools();
+    } catch (e) {
+      mainWindow?.webContents.closeDevTools();
+    }
+    sendcustomlocalediagnostics();
+  });
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
 
   mainWindow.on('close', (e) => {
@@ -1351,6 +2125,54 @@ ipcMain.handle('open-external', async (event, url) => {
   await shell.openExternal(url);
 });
 
+ipcMain.handle('open-console-window', async (event, serverId) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return { ok: false, reason: 'unauthorized' };
+  const id = String(serverId || '').trim();
+  if (!id || id.length > 200) return { ok: false, reason: 'invalid-server' };
+
+  const existing = consoleWindows.get(id);
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore();
+    existing.focus();
+    return { ok: true, existing: true };
+  }
+
+  const win = new BrowserWindow({
+    width: 1100,
+    height: 760,
+    minWidth: 640,
+    minHeight: 420,
+    frame: false,
+    backgroundColor: '#050608',
+    autoHideMenuBar: true,
+    icon: path.join(__dirname, 'src', 'assets', 'logo.png'),
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  win.setMenu(null);
+  consoleWindows.set(id, win);
+  win.on('closed', () => {
+    if (consoleWindows.get(id) === win) consoleWindows.delete(id);
+  });
+  win.webContents.on('devtools-opened', () => {
+    try {
+      if (!appPasscodeAuthorized && loadSecretStore().appPasscode) win.webContents.closeDevTools();
+    } catch (error) {
+      win.webContents.closeDevTools();
+    }
+  });
+  try {
+    await win.loadFile(path.join(__dirname, 'index.html'), { query: { consoleServer: id } });
+    return { ok: true, existing: false };
+  } catch (error) {
+    if (!win.isDestroyed()) win.close();
+    return { ok: false, reason: 'window-failed' };
+  }
+});
+
 ipcMain.handle('open-in-explorer', async (event, filePath) => {
   shell.showItemInFolder(filePath);
 });
@@ -1369,7 +2191,7 @@ function ensurecustomlocalesdir() {
     if (!fs.existsSync(CUSTOM_LOCALES_DIR)) fs.mkdirSync(CUSTOM_LOCALES_DIR, { recursive: true });
     if (!fs.existsSync(CUSTOM_LOCALES_TXT)) fs.writeFileSync(CUSTOM_LOCALES_TXT, CUSTOM_LOCALES_TXT_CONTENT, 'utf8');
   } catch (e) {
-    console.warn('[custom-locales] could not create folder:', e.message);
+    customLocaleDiagnostics.push({ name: 'custom-locales', errors: ['could not create folder: ' + e.message] });
   }
 }
 
@@ -1420,6 +2242,7 @@ function validatecustomlocale(file) {
 }
 
 function listcustomlocales() {
+  customLocaleDiagnostics = [];
   ensurecustomlocalesdir();
   const out = [];
   const builtin = getbuiltinlocalecodes();
@@ -1429,20 +2252,21 @@ function listcustomlocales() {
     if (!name.toLowerCase().endsWith('.json')) continue;
     const code = name.slice(0, -5);
     if (!/^[A-Za-z0-9_-]+$/.test(code)) {
-      console.warn('[custom-locales] skipped "' + name + '": file name may only contain letters, numbers, - and _');
+      customLocaleDiagnostics.push({ name, errors: ['file name may only contain letters, numbers, - and _'] });
       continue;
     }
     if (builtin.includes(code)) {
-      console.warn('[custom-locales] skipped "' + name + '": conflicts with built-in locale');
+      customLocaleDiagnostics.push({ name, errors: ['conflicts with built-in locale'] });
       continue;
     }
     const { errors } = validatecustomlocale(path.join(CUSTOM_LOCALES_DIR, name));
     if (errors.length) {
-      console.warn('[custom-locales] skipped "' + name + '":\n  - ' + errors.slice(0, 10).join('\n  - ') + (errors.length > 10 ? '\n  ...' : ''));
+      customLocaleDiagnostics.push({ name, errors });
       continue;
     }
     out.push({ code, name: code + ' (custom-locales)' });
   }
+  sendcustomlocalediagnostics();
   return out;
 }
 
@@ -1541,7 +2365,7 @@ ipcMain.handle('ssh-connect', async (event, config) => {
       try { if (conn._sock) conn._sock.setNoDelay(true); } catch (e) {}
       conn.shell({ term: 'xterm-256color', cols: config.cols || 80, rows: config.rows || 24 }, (err, stream) => {
         if (err) { done(err.message || 'Shell request failed'); return; }
-        const entry = { conn, stream, win, ready: false, pendingData: [], closed: false };
+        const entry = { conn, stream, win, secretId: config.secretId || null, ready: false, pendingData: [], closed: false };
         sshConnections.set(id, entry);
 
         const closeEntry = (reason) => {
@@ -2015,6 +2839,11 @@ ipcMain.handle('get-app-version', async () => {
   return APP_VERSION;
 });
 
+ipcMain.handle('get-open-console-server-ids', async (event) => {
+  if (!isAppRenderer(event)) throw new Error('Unauthorized open-server count request.');
+  return [...consoleWindows.keys()];
+});
+
 ipcMain.handle('check-update', async () => {
   try {
     const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
@@ -2086,9 +2915,11 @@ ipcMain.handle('run-installer-update', async (event, installerPath) => {
 
 ipcMain.handle('toggle-devtools', async (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
+  if (!appPasscodeAuthorized && loadSecretStore().appPasscode) return false;
   if (win) {
     win.webContents.toggleDevTools();
   }
+  return true;
 });
 
 ipcMain.handle('win-minimize', (event) => {
@@ -2243,6 +3074,7 @@ ipcMain.handle('discord-rpc-set-activity', async (event, activity) => {
 });
 
 async function checkserverstatus(server) {
+  if (server?.secretId && loadSecretStore().lockedServers[server.secretId] && !getUnlockedServer(server.secretId)) return 'locked';
   if (server.type === 'VPS/VDS') {
     return checkvpsstatus(server);
   }
@@ -2322,6 +3154,7 @@ function runmonitorcheck() {
 }
 
 async function checkserveralerts(server) {
+  if (server?.secretId && loadSecretStore().lockedServers[server.secretId] && !getUnlockedServer(server.secretId)) return;
   let stats = null;
   const apiKey = server.secretId ? loadSecretStore().servers[server.secretId]?.apiKey : server.apiKey;
   if (server.type === 'Pterodactyl' && server.panelUrl && apiKey && server.uuid) {

@@ -31,14 +31,24 @@ ipcRenderer.on('ssh-close', (event, id, reason) => {
   sshCallbacks.close.forEach(c => c.cb(id, reason));
 });
 
+ipcRenderer.on('custom-locales-diagnostics', (event, reports) => {
+  if (!Array.isArray(reports)) return;
+  reports.forEach(report => {
+    if (!report || typeof report.name !== 'string' || !Array.isArray(report.errors)) return;
+    console.warn(`[custom-locales] skipped "${report.name}":\n  - ${report.errors.slice(0, 10).join('\n  - ')}${report.errors.length > 10 ? '\n  ...' : ''}`);
+  });
+});
+
 contextBridge.exposeInMainWorld('electronAPI', {
   appversion: () => ipcRenderer.invoke('get-app-version'),
   getlocale: (lang) => ipcRenderer.invoke('get-locale-data', lang),
+  getopenconsoleserverids: () => ipcRenderer.invoke('get-open-console-server-ids'),
   getcustomlocales: () => ipcRenderer.invoke('get-custom-locales'),
   checkupdate: () => ipcRenderer.invoke('check-update'),
   checkinstaller: (installerPath) => ipcRenderer.invoke('check-installer', installerPath),
   runinstallerupdate: (installerPath) => ipcRenderer.invoke('run-installer-update', installerPath),
   quitapp: () => ipcRenderer.invoke('quit-app'),
+  openconsolewindow: (serverId) => ipcRenderer.invoke('open-console-window', serverId),
   connectwebsocket: (url, token, headers, origin) => {
     return ipcRenderer.invoke('ws-connect', url, token, headers, origin);
   },
@@ -219,11 +229,30 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   securestoremigrate: (legacy) => ipcRenderer.invoke('secure-store-migrate', legacy),
   securestoresaveservers: (servers) => ipcRenderer.invoke('secure-store-save-servers', servers),
+  securestorelockservers: (targets, allServers) => ipcRenderer.invoke('secure-store-lock-servers', targets, allServers),
+  securestoreunlockserver: (secretId, password) => ipcRenderer.invoke('secure-store-unlock-server', secretId, password),
+  securestoreremoveserverlock: (secretId, password) => ipcRenderer.invoke('secure-store-remove-server-lock', secretId, password),
+  securestoreserverlockstates: (ids) => ipcRenderer.invoke('secure-store-server-lock-states', ids),
+  securestoreassertserver: (secretId) => ipcRenderer.invoke('secure-store-assert-server', secretId),
+  securestorereclockserver: (secretId) => ipcRenderer.invoke('secure-store-relock-server', secretId),
+  securestoreexportvault: (secretId) => ipcRenderer.invoke('secure-store-export-vault', secretId),
+  securestoreimportvaults: (vaults) => ipcRenderer.invoke('secure-store-import-vaults', vaults),
+  securestoredeletevaults: (servers, remainingServers) => ipcRenderer.invoke('secure-store-delete-vaults', servers, remainingServers),
+  onservervaultexpired: (callback) => {
+    const handler = (event, secretId) => callback(secretId);
+    ipcRenderer.on('server-vault-expired', handler);
+    return () => ipcRenderer.removeListener('server-vault-expired', handler);
+  },
   securestoresavekeychain: (keys) => ipcRenderer.invoke('secure-store-save-keychain', keys),
   securestoresavesftp: (connections) => ipcRenderer.invoke('secure-store-save-sftp', connections),
   securestoresavetoken: (name, value) => ipcRenderer.invoke('secure-store-save-token', name, value),
   securestoresavemcpluginkey: (id, value, origin) => ipcRenderer.invoke('secure-store-save-mcplugin-key', id, value, origin),
   securestoreclear: () => ipcRenderer.invoke('secure-store-clear'),
+  securestoresetapppasscode: (hash, salt) => ipcRenderer.invoke('secure-store-set-app-passcode', hash, salt),
+  securestoreremoveapppasscode: () => ipcRenderer.invoke('secure-store-remove-app-passcode'),
+  securestoreverifyapppasscode: (passcode, hash, salt) => ipcRenderer.invoke('secure-store-verify-app-passcode', passcode, hash, salt),
+  securestoreapppasscodestate: () => ipcRenderer.invoke('secure-store-app-passcode-state'),
+  securestorelockapp: () => ipcRenderer.invoke('secure-store-lock-app'),
   securetokenrequest: (name, url, options) => ipcRenderer.invoke('secure-token-request', name, url, options),
   securemcpluginrequest: (id, url, options) => ipcRenderer.invoke('secure-mcplugin-request', id, url, options),
   pufferauthenticate: (secretId, panelUrl, clientId) => ipcRenderer.invoke('puffer-authenticate', secretId, panelUrl, clientId),
@@ -283,6 +312,28 @@ contextBridge.exposeInMainWorld('electronAPI', {
   mcpsetallpermissions: (mode) => ipcRenderer.invoke('mcp-set-all-permissions', mode),
   mcpregeneratetoken: () => ipcRenderer.invoke('mcp-regenerate-token'),
   mcpclearactivity: () => ipcRenderer.invoke('mcp-clear-activity'),
+  linkbrowseropen: (payload) => ipcRenderer.invoke('link-browser-open', payload),
+  linkbrowsershow: () => ipcRenderer.invoke('link-browser-show'),
+  linkbrowserhide: () => ipcRenderer.invoke('link-browser-hide'),
+  linkbrowsersuspend: () => ipcRenderer.invoke('link-browser-suspend'),
+  linkbrowsernavigate: (payload) => ipcRenderer.invoke('link-browser-navigate', payload),
+  linkbrowserbounds: (bounds) => ipcRenderer.send('link-browser-bounds', bounds),
+  onlinkbrowserstate: (callback) => {
+    const handler = (event, state) => callback(state);
+    ipcRenderer.on('link-browser-state', handler);
+    return () => ipcRenderer.removeListener('link-browser-state', handler);
+  },
+  onlinkbrowserconsent: (callback) => {
+    const handler = (event, payload) => callback(payload);
+    ipcRenderer.on('link-browser-consent', handler);
+    return () => ipcRenderer.removeListener('link-browser-consent', handler);
+  },
+  onlinkbrowserconsentcancel: (callback) => {
+    const handler = (event, requestId) => callback(requestId);
+    ipcRenderer.on('link-browser-consent-cancel', handler);
+    return () => ipcRenderer.removeListener('link-browser-consent-cancel', handler);
+  },
+  linkbrowserconsentresponse: (payload) => ipcRenderer.send('link-browser-consent-response', payload),
   mcpsetlocked: (locked) => ipcRenderer.send('mcp-set-locked', locked),
   mcpoperationresult: (payload) => ipcRenderer.send('mcp-operation-result', payload),
   mcpapprovalresult: (payload) => ipcRenderer.send('mcp-approval-result', payload),

@@ -3,8 +3,11 @@ const AppSettings = {
   PASSCODE_HASH_KEY: 'ctrl_passcode_hash',
   PASSCODE_SALT_KEY: 'ctrl_passcode_salt',
   PASSCODE_ENABLED_KEY: 'ctrl_passcode_enabled',
+  _passcodeEnabled: null,
+  _passcodeAuthorized: false,
   _defaults: {
     theme: 'dark',
+    snowfall: true,
     pollInterval: 10,
     discordrpc: false,
     discordshowserver: true,
@@ -19,6 +22,16 @@ const AppSettings = {
       this._data = Object.assign({}, this._defaults);
     }
     this.updatelockbutton();
+  },
+
+  async syncpasscodestate() {
+    const state = await window.electronAPI?.securestoreapppasscodestate?.();
+    if (state && typeof state.enabled === 'boolean') {
+      this._passcodeEnabled = state.enabled;
+      this._passcodeAuthorized = state.authorized === true;
+      localStorage.setItem(this.PASSCODE_ENABLED_KEY, state.enabled ? 'true' : 'false');
+    }
+    return state;
   },
 
   save() {
@@ -67,6 +80,17 @@ const AppSettings = {
     }
   },
 
+  togglesnowfall() {
+    const enabled = !this.get('snowfall');
+    this.set('snowfall', enabled);
+    Snowfall.setEnabled(enabled);
+    const toggle = Utils.el('snowfallToggle');
+    if (toggle) {
+      toggle.classList.toggle('active', enabled);
+      toggle.setAttribute('aria-checked', String(enabled));
+    }
+  },
+
   async hashpasscode(passcode, salt) {
     const enc = new TextEncoder();
     const data = enc.encode(salt + passcode);
@@ -82,7 +106,9 @@ const AppSettings = {
   },
 
   ispasscodeenabled() {
-    return localStorage.getItem(this.PASSCODE_ENABLED_KEY) === 'true';
+    return typeof this._passcodeEnabled === 'boolean'
+      ? this._passcodeEnabled
+      : localStorage.getItem(this.PASSCODE_ENABLED_KEY) === 'true';
   },
 
   updatelockbutton() {
@@ -93,24 +119,35 @@ const AppSettings = {
   async setpasscode(passcode) {
     const salt = this.generatesalt();
     const hash = await this.hashpasscode(passcode, salt);
-    localStorage.setItem(this.PASSCODE_HASH_KEY, hash);
-    localStorage.setItem(this.PASSCODE_SALT_KEY, salt);
+    await window.electronAPI.securestoresetapppasscode(hash, salt);
+    localStorage.removeItem(this.PASSCODE_HASH_KEY);
+    localStorage.removeItem(this.PASSCODE_SALT_KEY);
     localStorage.setItem(this.PASSCODE_ENABLED_KEY, 'true');
+    this._passcodeEnabled = true;
     this.updatelockbutton();
   },
 
   async verifypasscode(passcode) {
     const hash = localStorage.getItem(this.PASSCODE_HASH_KEY);
     const salt = localStorage.getItem(this.PASSCODE_SALT_KEY);
-    if (!hash || !salt) return false;
+    if (window.electronAPI?.securestoreverifyapppasscode) {
+      const result = await window.electronAPI.securestoreverifyapppasscode(passcode, hash || '', salt || '');
+      localStorage.removeItem(this.PASSCODE_HASH_KEY);
+      localStorage.removeItem(this.PASSCODE_SALT_KEY);
+      if (result?.ok) this._passcodeAuthorized = true;
+      return result;
+    }
+    if (!hash || !salt) return { ok: false, retryAfterMs: 0 };
     const inputHash = await this.hashpasscode(passcode, salt);
-    return inputHash === hash;
+    return { ok: inputHash === hash, retryAfterMs: 0 };
   },
 
-  removepasscode() {
+  async removepasscode() {
+    await window.electronAPI.securestoreremoveapppasscode();
     localStorage.removeItem(this.PASSCODE_HASH_KEY);
     localStorage.removeItem(this.PASSCODE_SALT_KEY);
     localStorage.setItem(this.PASSCODE_ENABLED_KEY, 'false');
+    this._passcodeEnabled = false;
     this.updatelockbutton();
   },
 
@@ -146,6 +183,7 @@ const AppSettings = {
     const container = Utils.el('tabappsettings');
     if (!container) return;
     const theme = this.get('theme');
+    const snowfallEnabled = this.get('snowfall') !== false;
     const poll = this.get('pollInterval');
     const rpc = this.get('discordrpc');
     const showserver = this.get('discordshowserver');
@@ -175,6 +213,15 @@ const AppSettings = {
                   ${t('settings.oled')}
                 </button>
               </div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="settings-row-label">${t('settings.snowfall.title')}</div>
+                <div class="settings-row-desc">${t('settings.snowfall.desc')}</div>
+              </div>
+              <button class="settings-toggle ${snowfallEnabled ? 'active' : ''}" id="snowfallToggle" type="button" role="switch" aria-checked="${snowfallEnabled}" aria-label="${t('settings.snowfall.title')}" onclick="AppSettings.togglesnowfall()">
+                <span class="settings-toggle-knob"></span>
+              </button>
             </div>
           </div>
         </div>
@@ -597,7 +644,12 @@ const AppSettings = {
       return;
     }
 
-    await this.setpasscode(pass);
+    try {
+      await this.setpasscode(pass);
+    } catch (saveError) {
+      if (error) { error.style.display = ''; error.textContent = saveError?.message || String(saveError); }
+      return;
+    }
     input.value = '';
     confirm.value = '';
     this.render();
@@ -605,14 +657,19 @@ const AppSettings = {
   },
 
   disablepasscode() {
-    Modal.confirm(t('settings.passcode.remove'), t('settings.passcode.remove.confirm'), () => {
-      this.removepasscode();
-      this.render();
+    Modal.confirm(t('settings.passcode.remove'), t('settings.passcode.remove.confirm'), async () => {
+      try {
+        await this.removepasscode();
+        this.render();
+      } catch (error) {
+        Modal.alert(t('settings.passcode.remove'), error?.message || String(error));
+      }
     });
   },
 
   async checkonstartup() {
     if (!this.ispasscodeenabled()) return true;
+    if (this._passcodeAuthorized) return true;
     return new Promise((resolve) => {
       LockScreen.show(resolve);
     });

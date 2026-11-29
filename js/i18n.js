@@ -105,6 +105,9 @@ const I18n = {
     document.querySelectorAll('[data-i18n-title]').forEach(el => {
       el.setAttribute('title', this.t(el.dataset.i18nTitle));
     });
+    document.querySelectorAll('[data-i18n-aria-label]').forEach(el => {
+      el.setAttribute('aria-label', this.t(el.dataset.i18nAriaLabel));
+    });
     document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
       el.setAttribute('placeholder', this.t(el.dataset.i18nPlaceholder));
     });

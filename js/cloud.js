@@ -277,7 +277,7 @@ const CTRLCloud = {
     if (btn) btn.disabled = true;
     try {
       await this.api('POST', '/api/sync/upload', {
-        servers: Servers.list,
+        servers: await this.serversforcloud(),
         keychain: ServerKeychain.keys,
         folders: Servers.folders
       });
@@ -301,8 +301,8 @@ const CTRLCloud = {
         Servers.list = data.servers;
         ServerKeychain.keys = data.keychain || [];
         Servers.folders = data.folders || [];
-        Servers.save();
-        ServerKeychain.save();
+        await Servers.save();
+        await ServerKeychain.save();
         Servers.render();
         Servers.renderworkspaces();
         ServerKeychain.renderall();
@@ -376,7 +376,7 @@ const CTRLCloud = {
     if (event === 'delete' && !this.autosync.onServerDelete) return;
     try {
       await this.api('POST', '/api/sync/upload', {
-        servers: Servers.list,
+        servers: await this.serversforcloud(),
         keychain: ServerKeychain.keys,
         folders: Servers.folders
       });
@@ -390,7 +390,7 @@ const CTRLCloud = {
     if (!this.autosync.onLaunch) return;
     try {
       await this.api('POST', '/api/sync/upload', {
-        servers: Servers.list,
+        servers: await this.serversforcloud(),
         keychain: ServerKeychain.keys,
         folders: Servers.folders
       });
@@ -405,6 +405,16 @@ const CTRLCloud = {
     if (m10 === 1 && m100 !== 11) return 'one';
     if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'few';
     return 'many';
+  },
+
+  async serversforcloud() {
+    return Promise.all(Servers.list.map(async server => {
+      if (!server.vaultProtected) return server;
+      const envelope = await window.electronAPI.securestoreexportvault(server.secretId);
+      const copy = { id: server.secretId, secretId: server.secretId, name: 'Locked server', type: 'Locked', locked: true, vaultProtected: true };
+      if (envelope) copy.lockEnvelope = envelope;
+      return copy;
+    }));
   },
 
   timeago(iso) {

@@ -3,15 +3,13 @@ const Windows = {
   activeId: null,
   _nextId: 1,
   _closed: [],
+  consolePopoutId: null,
+  consolePopout: false,
 
   open(serverIndex) {
     const server = Servers.list[serverIndex];
     if (!server) return;
-    if (server.type === 'Link') {
-      if (server.host) window.electronAPI.openexternal(server.host);
-      return;
-    }
-    if (server.type !== 'Pterodactyl' && server.type !== 'Calagopus' && server.type !== 'PufferPanel' && server.type !== 'Pterodactyl Admin' && server.type !== 'VPS/VDS') return;
+    if (server.type !== 'Pterodactyl' && server.type !== 'Calagopus' && server.type !== 'PufferPanel' && server.type !== 'Pterodactyl Admin' && server.type !== 'VPS/VDS' && server.type !== 'Link') return;
 
     const existing = this.windows.find(w => w.serverIndex === serverIndex);
     if (existing) {
@@ -95,11 +93,20 @@ const Windows = {
     if (this.activeId) this.minimize(this.activeId);
   },
 
+  showdashboard() {
+    const active = this.windows.find(w => w.id === this.activeId);
+    if (active) active.minimized = true;
+    this.activeId = null;
+    this.rendertaskbar();
+    App.showserverlist();
+  },
+
   closeactive() {
     if (this.activeId) this.close(this.activeId);
   },
 
   _hidewindow() {
+    if (typeof LinkBrowser !== 'undefined') LinkBrowser.hide();
     if (typeof pufferpanel !== 'undefined') pufferpanel.stop_live();
     if (App.currentServer) {
       if (App.currentServer.type === 'VPS/VDS') VPSConsole.detach();
@@ -181,10 +188,13 @@ const Windows = {
     container.innerHTML = this.windows.map(win => {
       const server = Servers.list[win.serverIndex];
       const icon = server ? Servers.geticon(server) : '';
+      const fullTitle = String(win.title || server?.name || '');
+      const titleChars = Array.from(fullTitle);
+      const shortTitle = titleChars.length > 12 ? titleChars.slice(0, 12).join('') + '…' : fullTitle;
       const isActive = this.activeId === win.id && !win.minimized;
-      return '<button class="taskbar-item' + (isActive ? ' active' : '') + '" data-wid="' + win.id + '">' +
+      return '<button class="taskbar-item' + (isActive ? ' active' : '') + '" data-wid="' + win.id + '" title="' + Utils.escape(fullTitle) + '">' +
         '<span class="taskbar-item-icon">' + icon + '</span>' +
-        '<span>' + Utils.escape(win.title) + '</span>' +
+        '<span>' + Utils.escape(shortTitle) + '</span>' +
         '<span class="taskbar-item-close" data-action="close" data-wid="' + win.id + '">' +
           '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>' +
         '</span>' +
@@ -203,6 +213,7 @@ const Windows = {
         Windows.close(parseInt(btn.dataset.wid));
       });
     });
+    App.updateopenservercount();
   }
 };
 
@@ -212,9 +223,13 @@ const App = {
   currentServerPage: 'console',
   _pollInterval: null,
   _dragging: false,
+  _openServerCountTimer: null,
+  _detachedConsoleServerIds: [],
 
   async init() {
+    this.consolePopoutId = new URLSearchParams(window.location.search).get('consoleServer');
     await SecretStorage.init();
+    await AppSettings.syncpasscodestate();
     Theme.init();
     Modal.init();
     AppSettings.load();
@@ -222,7 +237,40 @@ const App = {
     const passcodeOk = await AppSettings.checkonstartup();
     if (!passcodeOk) return;
 
+    this.consolePopout = Boolean(this.consolePopoutId);
+    if (this.consolePopout) document.body.classList.add('console-popout-mode');
+    if (!this.consolePopout) Snowfall.init();
     Servers.init();
+    if (this.consolePopoutId) {
+      this.bindevents();
+      this.bindwindowcontrols();
+      this.wirevpsexecutors();
+      ServerFiles.init();
+      Servers.render();
+      const serverIndex = Servers.list.findIndex(server =>
+        [server.secretId, server.uuid, server.id].some(value => String(value || '') === this.consolePopoutId)
+      );
+      const server = Servers.list[serverIndex];
+      if (!server || !['Pterodactyl', 'Calagopus', 'PufferPanel', 'VPS/VDS'].includes(server.type)) {
+        Modal.alert(t('console.popout'), t('console.popout.missing'));
+        return;
+      }
+      window.addEventListener('beforeunload', () => {
+        ServerConsole.destroy();
+        VPSConsole.destroy();
+        pufferpanel.stop_live();
+      }, { once: true });
+      if (server.locked) {
+        Servers.unlockserver(serverIndex);
+        return;
+      }
+      const icon = Utils.el('windowTitleIcon');
+      const title = Utils.el('windowTitleText');
+      if (icon) icon.innerHTML = Servers.geticon(server);
+      if (title) title.textContent = server.name;
+      this._showservercontent(server);
+      return;
+    }
     this.initservershelf();
     if (typeof AcceptServers !== 'undefined') AcceptServers.init();
     ServerFiles.init();
@@ -261,7 +309,33 @@ const App = {
     }
 
     this.startpolling();
+    this.startopenservercount();
     CTRLCloud.autosynconlaunch();
+  },
+
+  startopenservercount() {
+    if (this._openServerCountTimer) clearInterval(this._openServerCountTimer);
+    const update = async () => {
+      try {
+        const ids = await window.electronAPI.getopenconsoleserverids();
+        this._detachedConsoleServerIds = Array.isArray(ids) ? ids.map(String) : [];
+        this.updateopenservercount();
+      } catch (error) {}
+    };
+    update();
+    this._openServerCountTimer = setInterval(update, 2000);
+  },
+
+  updateopenservercount() {
+    const count = Utils.el('openServerCount');
+    if (!count) return;
+    const ids = new Set();
+    Windows.windows.forEach(win => {
+      const server = Servers.list[win.serverIndex];
+      ids.add(String(server?.secretId || server?.uuid || server?.id || `window-${win.id}`));
+    });
+    this._detachedConsoleServerIds.forEach(id => ids.add(String(id)));
+    count.textContent = String(ids.size);
   },
 
   initservershelf() {
@@ -388,6 +462,11 @@ const App = {
 
     Utils.el('sidebarCollapseBtn').addEventListener('click', () => {
       Utils.el('sidebar').classList.toggle('collapsed');
+    });
+
+    Utils.el('dashboardLogo').addEventListener('click', (e) => {
+      e.preventDefault();
+      Windows.showdashboard();
     });
 
     document.querySelectorAll('#mainNav .nav-item').forEach(item => {
@@ -553,6 +632,7 @@ const App = {
   },
 
   showserverlist() {
+    if (typeof LinkBrowser !== 'undefined') LinkBrowser.hide();
     if (typeof pufferpanel !== 'undefined') pufferpanel.stop_live();
     if (ServerFiles.editor) ServerFiles.closeeditor();
     if (this.currentServer) {
@@ -628,11 +708,8 @@ const App = {
     if (Servers._didrag) { Servers._didrag = false; return; }
     const server = Servers.list[index];
     if (!server) return;
-    if (server.type === 'Link') {
-      if (server.host) window.electronAPI.openexternal(server.host);
-      return;
-    }
-    if (server.type !== 'Pterodactyl' && server.type !== 'Calagopus' && server.type !== 'PufferPanel' && server.type !== 'Pterodactyl Admin' && server.type !== 'VPS/VDS') return;
+    if (server.locked) return Servers.unlockserver(index);
+    if (server.type !== 'Pterodactyl' && server.type !== 'Calagopus' && server.type !== 'PufferPanel' && server.type !== 'Pterodactyl Admin' && server.type !== 'VPS/VDS' && server.type !== 'Link') return;
 
     const existing = Windows.windows.find(w => w.serverIndex === index);
     if (existing) {
@@ -657,14 +734,20 @@ const App = {
   },
 
   _showservercontent(server) {
+    if (typeof LinkBrowser !== 'undefined' && this.currentServer?.type === 'Link' && this.currentServer !== server) LinkBrowser.hide();
     if (this.currentServer && this.currentServer !== server) {
       if (typeof pufferpanel !== 'undefined') pufferpanel.stop_live();
       if (this.currentServer.type === 'VPS/VDS') VPSConsole.detach();
       else if (this.currentServer.type === 'Pterodactyl' || this.currentServer.type === 'Calagopus') ServerConsole.detach();
     }
     this.currentServer = server;
+    const popoutButton = Utils.el('windowConsolePopout');
+    if (popoutButton) {
+      const supportsConsole = ['Pterodactyl', 'Calagopus', 'PufferPanel', 'VPS/VDS'].includes(server.type);
+      popoutButton.style.display = supportsConsole && !this.consolePopout ? '' : 'none';
+    }
     calagopussettings.start(server);
-    calagopusactivity.start(server);
+    if (!this.consolePopout) calagopusactivity.start(server);
     if (typeof CTRLPlugin !== 'undefined') {
       CTRLPlugin.emit('server:select', { server });
     }
@@ -691,7 +774,7 @@ const App = {
     Utils.el('tabMultiTerm').style.display = 'none';
     Utils.el('tabappsettings').style.display = 'none';
     if (Utils.el('tabAcceptServers')) Utils.el('tabAcceptServers').style.display = 'none';
-    DiscordRPC.updateserver(server.name);
+    if (!this.consolePopout) DiscordRPC.updateserver(server.name);
 
     document.querySelectorAll('#serverNav .nav-item').forEach(item => {
       item.classList.add('hidden');
@@ -699,6 +782,20 @@ const App = {
 
     const navPlugins = Utils.el('navplugins');
     const navMods = Utils.el('navmods');
+
+    if (server.type === 'Link') {
+      Utils.el('topbarActions').style.display = 'none';
+      Utils.el('topbarServerActions').style.display = 'none';
+      Utils.el('topbarResources').style.display = 'none';
+      Utils.el('backToServers').classList.remove('hidden');
+      document.querySelectorAll('.server-page-tab').forEach(tab => tab.style.display = 'none');
+      Utils.el('linkBrowserPage').style.display = 'flex';
+      this.currentServerPage = 'linkBrowser';
+      if (navPlugins) navPlugins.style.display = 'none';
+      if (navMods) navMods.style.display = 'none';
+      LinkBrowser.show(server);
+      return;
+    }
 
     if (server.type === 'Pterodactyl Admin') {
       document.querySelectorAll('#serverNav .nav-item[data-paneladmin]').forEach(item => {
@@ -759,10 +856,10 @@ const App = {
       this.switchserverpage('console');
       ServerConsole.init(server);
 
-      if (server.type === 'Pterodactyl') Plugins.detect(server).then(() => {
+      if (!this.consolePopout && server.type === 'Pterodactyl') Plugins.detect(server).then(() => {
         if (navPlugins) navPlugins.style.display = Plugins.hasplugins ? '' : 'none';
       });
-      if (server.type === 'Pterodactyl') Mods.detect(server).then(() => {
+      if (!this.consolePopout && server.type === 'Pterodactyl') Mods.detect(server).then(() => {
         if (navMods) navMods.style.display = Mods.hasmods ? '' : 'none';
       });
     }
@@ -770,6 +867,20 @@ const App = {
 
   _inwindowsmode() {
     return Windows.windows.length > 0;
+  },
+
+  async openconsoleinwindow() {
+    const server = this.currentServer;
+    if (!server || !['Pterodactyl', 'Calagopus', 'PufferPanel', 'VPS/VDS'].includes(server.type)) return;
+    const id = server.secretId || server.uuid || server.id;
+    if (!id || !window.electronAPI?.openconsolewindow) return;
+    const result = await window.electronAPI.openconsolewindow(id);
+    if (result?.ok) {
+      if (server.type === 'VPS/VDS') VPSConsole.destroy();
+      else if (server.type === 'PufferPanel') pufferpanel.stop_live();
+      else ServerConsole.destroy();
+      this.showserverlist();
+    }
   },
 
   switchserverpage(page) {

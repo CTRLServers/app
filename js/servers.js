@@ -20,6 +20,13 @@ const Servers = {
       App.showserverlist();
     });
     document.addEventListener('click', (e) => this._onclick(e));
+    document.addEventListener('keydown', (e) => {
+      const locked = e.target.closest('.server-card-locked, .server-row-locked');
+      if (locked && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        this.openserver(parseInt(locked.dataset.index, 10));
+      }
+    });
     document.addEventListener('contextmenu', (e) => this._oncontextmenu(e));
     const modalbody = Utils.el('modalBody');
     if (modalbody) modalbody.addEventListener('click', (e) => this._onmodalclick(e));
@@ -53,6 +60,7 @@ const Servers = {
       });
     }
     this._viewmode = this._loadviewmode();
+    this._vaultExpiryUnsubscribe = window.electronAPI?.onservervaullexpired?.((secretId) => this.handlevaultlocked(secretId));
     this._applyviewtoggle();
     document.querySelector('[data-action="export-servers"]')?.addEventListener('click', () => this.exportlist());
     document.querySelector('[data-action="import-servers"]')?.addEventListener('click', () => this.importlist());
@@ -131,11 +139,11 @@ const Servers = {
     if (e.target.closest('.card-action-btn')) return;
     const card = e.target.closest('.server-card');
     if (card && !e.defaultPrevented) {
-      App.openserver(parseInt(card.dataset.index, 10));
+      this.openserver(parseInt(card.dataset.index, 10));
       return;
     }
     const row = e.target.closest('.server-row');
-    if (row && !e.defaultPrevented) App.openserver(parseInt(row.dataset.index, 10));
+    if (row && !e.defaultPrevented) this.openserver(parseInt(row.dataset.index, 10));
   },
 
   _oncontextmenu(e) {
@@ -232,7 +240,11 @@ const Servers = {
     this._ctxmenu.classList.remove('active');
     const index = this._ctxindex;
     const action = btn.dataset.ctx;
-    if (action === 'pin') this.togglepin(index);
+    if (action === 'server-lock') this.lockserver(index);
+    else if (action === 'server-relock') this.locknowserver(index);
+    else if (action === 'server-remove-lock') this.removeserverlock(index);
+    else if (action === 'server-unlock') this.unlockserver(index);
+    else if (action === 'pin') this.togglepin(index);
     else if (action === 'tag') this.toggletag(index, this._ctxtags[parseInt(btn.dataset.tagIdx, 10)]);
     else if (action === 'newtag') this.showaddtag(index);
     else if (action === 'folder') this.movefolder(index, this._ctxfolders[parseInt(btn.dataset.folderIdx, 10)]);
@@ -345,7 +357,8 @@ const Servers = {
 
   load() {
     const data = localStorage.getItem('ctrl_servers');
-    this.list = data ? JSON.parse(data) : [];
+    this.list = Array.isArray(SecretStorage.loadedServers) ? SecretStorage.loadedServers : (data ? JSON.parse(data) : []);
+    SecretStorage.loadedServers = null;
     const fd = localStorage.getItem('ctrl_folders');
     this.folders = fd ? JSON.parse(fd) : [];
     this._apikeycache = {};
@@ -637,6 +650,17 @@ const Servers = {
   },
 
   _rendercard(server, index) {
+      if (server.locked) return `
+      <div class="server-card server-card-locked" data-key="${Utils.escape(this._serverkey(server))}" data-index="${index}" role="button" tabindex="0">
+        <div class="server-card-header">
+          <div class="server-name-row">
+            <span class="server-lock-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"></path></svg></span>
+            <div class="server-name">${t('serverlock.cardtitle')}</div>
+          </div>
+        </div>
+        <p>${t('serverlock.lockedcopy')}</p>
+        <span class="server-lock-action">${t('serverlock.unlock')}</span>
+      </div>`;
       const res = this.resources[server.uuid] || {};
       const memUsed = res.memory_bytes || 0;
       const memTotal = res.memory_limit_bytes || (server.limits?.memory || 0) * 1024 * 1024;
@@ -1044,7 +1068,17 @@ const Servers = {
           ${server.folder === f ? '✓ ' : ''}${Utils.escape(f)}
         </button>`).join('') + `<button type="button" class="context-menu-item" data-ctx="folder-clear">${t('dashboard.removefromfolder')}</button>`
       : '';
-    menu.innerHTML = `
+    if (server.locked) {
+      menu.innerHTML = `
+        <button type="button" class="context-menu-item" data-ctx="server-unlock">${t('serverlock.unlock')}</button>
+        <div class="context-menu-separator"></div>
+        <button type="button" class="context-menu-item danger" data-ctx="delete">${t('dashboard.delete')}</button>`;
+    } else menu.innerHTML = `
+      <button type="button" class="context-menu-item" data-ctx="${server.vaultProtected ? 'server-relock' : 'server-lock'}">
+        ${server.vaultProtected ? t('serverlock.locknow') : t('serverlock.add')}
+      </button>
+      ${server.vaultProtected ? `<button type="button" class="context-menu-item" data-ctx="server-remove-lock">${t('serverlock.remove')}</button>` : ''}
+      <div class="context-menu-separator"></div>
       <button type="button" class="context-menu-item" data-ctx="pin">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
@@ -1086,6 +1120,184 @@ const Servers = {
       }
     };
     setTimeout(() => document.addEventListener('click', close), 0);
+  },
+
+  openserver(index) {
+    const server = this.list[index];
+    if (!server) return;
+    if (server.locked) return this.unlockserver(index);
+    App.openserver(index);
+  },
+
+  lockserver(index) {
+    const server = this.list[index];
+    if (!server || server.locked) return;
+    const keySecretId = server.keySecretId;
+    const related = keySecretId && server.type === 'VPS/VDS'
+      ? this.list.map((item, itemIndex) => ({ item, itemIndex })).filter(({ item, itemIndex }) => itemIndex === index || (item.type === 'VPS/VDS' && item.keySecretId === keySecretId && !item.locked && !item.vaultProtected))
+      : [{ item: server, itemIndex: index }];
+    const targets = [...new Map(related.map(({ item, itemIndex }) => [item.secretId, { server: item, itemIndex }])).values()];
+    const passwordFields = targets.map(({ server: target }, targetIndex) => `
+      <div class="server-lock-password-group">
+        ${targets.length > 1 ? `<strong>${Utils.escape(target.name || target.type)}</strong>` : ''}
+        <label class="server-lock-field"><span>${t('serverlock.password')}</span><input class="form-input" data-lock-password="${targetIndex}" type="password" autocomplete="new-password" /></label>
+        <label class="server-lock-field"><span>${t('serverlock.confirm')}</span><input class="form-input" data-lock-confirm="${targetIndex}" type="password" autocomplete="new-password" /></label>
+      </div>`).join('');
+    Modal.open(t('serverlock.settitle'), `
+      <p class="server-lock-copy">${t(targets.length > 1 ? 'serverlock.setbodyshared' : 'serverlock.setbody', { count: targets.length })}</p>
+      ${passwordFields}
+      <div class="server-lock-error" id="serverLockError" role="alert"></div>
+      <div class="modal-actions"><button class="btn btn-secondary" id="serverLockCancel">${t('modal.cancel')}</button><button class="btn btn-primary" id="serverLockSubmit">${t('serverlock.add')}</button></div>
+    `, 'server-lock-modal');
+    Modal.closeguard = () => { Utils.el('modalBody')?.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; }); return true; };
+    Utils.el('serverLockCancel').addEventListener('click', () => Modal.close());
+    Utils.el('serverLockSubmit').addEventListener('click', async () => {
+      const error = Utils.el('serverLockError');
+      const entries = targets.map(({ server: target }, targetIndex) => ({
+        server: target,
+        password: Utils.el('modalBody').querySelector(`[data-lock-password="${targetIndex}"]`)?.value || ''
+      }));
+      for (let targetIndex = 0; targetIndex < targets.length; targetIndex++) {
+        const password = Utils.el('modalBody').querySelector(`[data-lock-password="${targetIndex}"]`)?.value || '';
+        const confirm = Utils.el('modalBody').querySelector(`[data-lock-confirm="${targetIndex}"]`)?.value || '';
+        if (password.length < 7) { error.textContent = t('serverlock.minlength'); return; }
+        if (password !== confirm) { error.textContent = t('serverlock.mismatch'); return; }
+      }
+      const submit = Utils.el('serverLockSubmit');
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const lockedServers = await window.electronAPI.securestorelockservers(entries, this.list);
+        lockedServers.forEach(locked => {
+          const lockedIndex = this.list.findIndex(item => item.secretId === locked.secretId);
+          if (lockedIndex >= 0) {
+            const previous = this.list[lockedIndex];
+            if (previous.type === 'PufferPanel' && typeof pufferpanel !== 'undefined') delete pufferpanel.token_cache[`${previous.panel_url}|${previous.client_id}`];
+            this.list[lockedIndex] = locked;
+          }
+        });
+        if (lockedServers.some(locked => App.currentServer?.secretId === locked.secretId)) App.showserverlist();
+        await this.save();
+        this.rendercards();
+        Modal.close();
+      } catch (e) {
+        error.textContent = this.passwordauthmessage(e);
+        submit.disabled = false;
+      }
+    });
+    setTimeout(() => Utils.el('modalBody')?.querySelector('[data-lock-password]')?.focus(), 0);
+  },
+
+  async locknowserver(index) {
+    const server = this.list[index];
+    if (!server?.vaultProtected || server.locked) return;
+    const secretId = server.secretId;
+    this._applyvaultlocked(secretId);
+    try {
+      await window.electronAPI.securestorereclockserver(secretId);
+      await this.save();
+      this.rendercards();
+    } catch (e) {
+      const currentIndex = this.list.findIndex(item => item.secretId === secretId);
+      if (currentIndex >= 0 && this.list[currentIndex]?.locked) this.list[currentIndex] = server;
+      this.rendercards();
+      Modal.alert(t('serverlock.unlocktitle'), e?.message || String(e));
+    }
+  },
+
+  _applyvaultlocked(secretId) {
+    const index = this.list.findIndex(server => server.secretId === secretId);
+    if (index < 0 || this.list[index].locked) return false;
+    const current = this.list[index];
+    if (current.type === 'PufferPanel' && typeof pufferpanel !== 'undefined') {
+      pufferpanel.stop_live();
+      delete pufferpanel.token_cache[`${current.panel_url}|${current.client_id}`];
+    }
+    const windows = Windows.windows.filter(win => this.list[win.serverIndex]?.secretId === secretId).map(win => win.id);
+    windows.forEach(id => Windows.close(id));
+    this.list[index] = { id: secretId, secretId, name: 'Locked server', type: 'Locked', locked: true, vaultProtected: true };
+    this.clearapikeycache(current);
+    if (App.currentServer?.secretId === secretId) {
+      if (typeof LinkBrowser !== 'undefined') LinkBrowser.hide();
+      App.showserverlist();
+    }
+    this.rendercards();
+    return true;
+  },
+
+  removeserverlock(index) {
+    const server = this.list[index];
+    if (!server?.vaultProtected || server.locked) return;
+    Modal.open(t('serverlock.removetitle'), `
+      <p class="server-lock-copy">${t('serverlock.removebody')}</p>
+      <label class="server-lock-field"><span>${t('serverlock.password')}</span><input class="form-input" id="serverRemoveLockPassword" type="password" autocomplete="current-password" /></label>
+      <div class="server-lock-error" id="serverRemoveLockError" role="alert"></div>
+      <div class="modal-actions"><button class="btn btn-secondary" id="serverRemoveLockCancel">${t('modal.cancel')}</button><button class="btn btn-primary" id="serverRemoveLockSubmit">${t('serverlock.remove')}</button></div>
+    `, 'server-lock-modal');
+    Modal.closeguard = () => { const input = Utils.el('serverRemoveLockPassword'); if (input) input.value = ''; return true; };
+    Utils.el('serverRemoveLockCancel').addEventListener('click', () => Modal.close());
+    Utils.el('serverRemoveLockSubmit').addEventListener('click', async () => {
+      const submit = Utils.el('serverRemoveLockSubmit');
+      const error = Utils.el('serverRemoveLockError');
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const restoredServer = await window.electronAPI.securestoreremoveserverlock(server.secretId, Utils.el('serverRemoveLockPassword').value);
+        this.list[index] = restoredServer;
+        Modal.close();
+        this.rendercards();
+        await this.save();
+        this.rendercards();
+      } catch (e) {
+        error.textContent = this.passwordauthmessage(e);
+        submit.disabled = false;
+      }
+    });
+    setTimeout(() => Utils.el('serverRemoveLockPassword')?.focus(), 0);
+  },
+
+  passwordauthmessage(error) {
+    const message = String(error?.message || error || '');
+    if (message === 'AUTH_PASSWORD_INCORRECT') return t('serverlock.incorrect');
+    const limited = message.match(/^AUTH_RATE_LIMIT:(\d+)$/);
+    if (limited) return t('serverlock.retry', { seconds: limited[1] });
+    return message || t('serverlock.incorrect');
+  },
+
+  unlockserver(index) {
+    const server = this.list[index];
+    if (!server?.locked) return;
+    Modal.open(t('serverlock.unlocktitle'), `
+      <p class="server-lock-copy">${t('serverlock.lockedcopy')}</p>
+      <label class="server-lock-field"><span>${t('serverlock.password')}</span><input class="form-input" id="serverUnlockPassword" type="password" autocomplete="current-password" /></label>
+      <div class="server-lock-error" id="serverUnlockError" role="alert"></div>
+      <div class="modal-actions"><button class="btn btn-secondary" id="serverUnlockCancel">${t('modal.cancel')}</button><button class="btn btn-primary" id="serverUnlockSubmit">${t('serverlock.unlock')}</button></div>
+    `, 'server-lock-modal');
+    Modal.closeguard = () => { const input = Utils.el('serverUnlockPassword'); if (input) input.value = ''; return true; };
+    Utils.el('serverUnlockCancel').addEventListener('click', () => Modal.close());
+    Utils.el('serverUnlockSubmit').addEventListener('click', async () => {
+      const submit = Utils.el('serverUnlockSubmit');
+      const error = Utils.el('serverUnlockError');
+      submit.disabled = true;
+      error.textContent = '';
+      try {
+        const result = await window.electronAPI.securestoreunlockserver(server.secretId, Utils.el('serverUnlockPassword').value);
+        this.list[index] = result.server;
+        Modal.close();
+        this.rendercards();
+        App.openserver(index);
+      } catch (e) {
+        error.textContent = this.passwordauthmessage(e);
+        submit.disabled = false;
+      }
+    });
+    setTimeout(() => Utils.el('serverUnlockPassword')?.focus(), 0);
+  },
+
+  async handlevaultlocked(secretId) {
+    if (!this._applyvaultlocked(secretId)) return;
+    await this.save().catch(() => {});
+    this.rendercards();
   },
 
   _collecttags() {
@@ -1306,6 +1518,7 @@ const Servers = {
   },
 
   _renderrow(server, index) {
+    if (server.locked) return `<tr class="server-row server-row-locked" data-key="${Utils.escape(this._serverkey(server))}" data-index="${index}" role="button" tabindex="0"><td colspan="9"><div class="server-lock-row"><span class="server-lock-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"></path></svg></span><strong>${t('serverlock.cardtitle')}</strong><span>${t('serverlock.lockedcopy')}</span><em>${t('serverlock.unlock')}</em></div></td></tr>`;
     const key = this._serverkey(server);
     const isselected = this._selected.has(key);
     const d = this._rowdata(server);
@@ -1424,11 +1637,13 @@ const Servers = {
 
   deleteserver(index) {
     document.querySelectorAll('.context-menu.active').forEach(m => m.classList.remove('active'));
-    Modal.confirm(t('dashboard.delete'), t('dashboard.delete.confirm', { n: 1, plural: I18n.getlang() === 'ru' ? '' : 's' }), () => {
+    Modal.confirm(t('dashboard.delete'), t('dashboard.delete.confirm', { n: 1, plural: I18n.getlang() === 'ru' ? '' : 's' }), async () => {
       const server = this.list[index];
       if (server) this._selected.delete(this._serverkey(server));
+      const remaining = this.list.filter((item, itemIndex) => itemIndex !== index);
+      if (server) await window.electronAPI.securestoredeletevaults([server], remaining);
       this.list.splice(index, 1);
-      this.save();
+      await this.save();
       this.render();
       CTRLCloud.autosyncupload('delete');
     });
@@ -1491,10 +1706,13 @@ const Servers = {
 
   massdelete() {
     const count = this._selected.size;
-    Modal.confirm(t('dashboard.delete'), t('dashboard.delete.confirm', { n: count, plural: this._ruplural(count) }), () => {
+    Modal.confirm(t('dashboard.delete'), t('dashboard.delete.confirm', { n: count, plural: this._ruplural(count) }), async () => {
+      const removed = this.list.filter(s => this._selected.has(this._serverkey(s)));
+      const remaining = this.list.filter(s => !this._selected.has(this._serverkey(s)));
+      await window.electronAPI.securestoredeletevaults(removed, remaining);
       this.list = this.list.filter(s => !this._selected.has(this._serverkey(s)));
       this._selected.clear();
-      this.save();
+      await this.save();
       this.render();
       CTRLCloud.autosyncupload('delete');
     });
@@ -2290,6 +2508,12 @@ const Servers = {
 
   async getexportdata() {
     const servers = await Promise.all(this.list.map(async (server) => {
+      if (server.vaultProtected) {
+        const envelope = await window.electronAPI.securestoreexportvault(server.secretId);
+        const copy = { id: server.secretId, secretId: server.secretId, name: 'Locked server', type: 'Locked', locked: true, vaultProtected: true };
+        if (envelope) copy.lockEnvelope = envelope;
+        return copy;
+      }
       const copy = { ...server };
       delete copy.apiKey;
       delete copy.client_secret;

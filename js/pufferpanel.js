@@ -1,5 +1,6 @@
 const pufferpanel = {
   token_cache: {},
+  _activeRequests: new Set(),
   console_timer: null,
   stats_timer: null,
   console_epoch: 0,
@@ -58,6 +59,7 @@ const pufferpanel = {
   async token(server) {
     const secretId = await this.resolve_secret(server);
     if (!secretId) throw new Error(t('puffer.credentials.missing'));
+    if (server.vaultProtected) await window.electronAPI.securestoreassertserver(secretId);
     const key = `${this.normalize_url(server.panel_url)}|${server.client_id}`;
     const cached = this.token_cache[key];
     if (cached && cached.expires_at > Date.now() + 30000) return cached.access_token;
@@ -100,14 +102,16 @@ const pufferpanel = {
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
     if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     const controller = new AbortController();
+    this._activeRequests.add(controller);
     const timer = setTimeout(() => controller.abort(), 30000);
     let response;
     try {
       response = await fetch(`${server.panel_url}${path}`, { ...options, headers, signal: controller.signal });
+      if (server.vaultProtected) await window.electronAPI.securestoreassertserver(server.secretId);
     } catch (error) {
       if (error.name === 'AbortError') throw new Error(t('puffer.timeout.request'));
       throw error;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); this._activeRequests.delete(controller); }
     if (response.status === 401 && retry) {
       delete this.token_cache[`${server.panel_url}|${server.client_id}`];
       return this.request(server, path, options, false);
@@ -213,6 +217,8 @@ const pufferpanel = {
     if (this.stats_timer) clearInterval(this.stats_timer);
     this.console_timer = null;
     this.stats_timer = null;
+    this._activeRequests.forEach(controller => controller.abort());
+    this._activeRequests.clear();
   },
 
   async load_page(page, server) {
