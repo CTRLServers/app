@@ -9,8 +9,30 @@ const SecretStorage = {
 
   async init() {
     if (this.ready) return;
+    const legacyServers = this._json('ctrl_servers', []).map(source => {
+      const server = { ...source };
+      const type = server.type || server.panelkind || '';
+      if (['Pterodactyl', 'Pterodactyl Admin', 'Calagopus'].includes(type)) {
+        const apiKey = server.key;
+        if (typeof apiKey === 'string' && apiKey && apiKey !== 'safeStorage') server.apiKey = apiKey;
+        delete server.key;
+      }
+      const panelUrl = server.panelUrl || server.panel_url || server.panel || server.url;
+      if (panelUrl) {
+        server.panelUrl = panelUrl;
+        if (type === 'PufferPanel') server.panel_url = panelUrl;
+      }
+      if (type === 'Calagopus') {
+        server.uuid = server.uuid || server.identifier || server.serveruuid || '';
+        server.identifier = server.identifier || server.uuid;
+      } else if (type === 'Pterodactyl' || type === 'Pterodactyl Admin') {
+        server.uuid = server.uuid || server.identifier || server.serveruuid || '';
+        server.identifier = server.identifier || server.uuid;
+      }
+      return server;
+    });
     const legacy = {
-      servers: this._json('ctrl_servers', []),
+      servers: legacyServers,
       keychain: this._json('ctrlservers_keychain', []),
       sftp: this._json('ctrlservers_sftp', []),
       appPasscode: {

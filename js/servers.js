@@ -1775,15 +1775,19 @@ const Servers = {
   async cloneserver(index) {
     const server = this.list[index];
     if (!server || (server.type !== 'Pterodactyl' && server.type !== 'Pterodactyl Admin')) return;
-    const apikey = await this.resolveapikey(server);
+    if (!server.secretId) {
+      Modal.alert('Unable to clone server', 'The saved API key is unavailable.');
+      return;
+    }
+    this._cloneSourceId = server.secretId;
+    this._cloneAdmin = server.type === 'Pterodactyl Admin';
+    const apikey = `ctrlservers-secret:${server.secretId}`;
     this.showpterodactylform();
-    setTimeout(() => {
-      const urlel = Utils.el('panelurl');
-      const keyel = Utils.el('apikey');
-      if (urlel) urlel.value = server.panelUrl || '';
-      if (keyel) keyel.value = apikey || '';
-      this.updatepterodactylkeywarning();
-    }, 50);
+    const urlel = Utils.el('panelurl');
+    const keyel = Utils.el('apikey');
+    if (urlel) urlel.value = server.panelUrl || server.panel_url || '';
+    if (keyel) keyel.value = apikey;
+    this.updatepterodactylkeywarning();
   },
 
   showpterodactylform() {
@@ -1794,7 +1798,7 @@ const Servers = {
       </div>
       <div class="form-group">
         <label class="form-label">${t('form.apikey')}</label>
-        <input class="form-input" type="password" id="apikey" placeholder="ptlc_..., ptla_..., hydro..., pacc... or rtlc..." oninput="Servers.updatepterodactylkeywarning()" />
+        <input class="form-input" type="password" id="apikey" placeholder="ptlc_..., ptla_..., hydro..., pacc..., rtlc... or any API key" oninput="Servers.updatepterodactylkeywarning()" />
         <div class="pterodactyl-key-warning" id="pterodactylkeywarning" style="display:none;">
           <strong>${t('form.key.warning.title')}</strong> ${t('form.key.warning.text')}
           <span>${t('form.key.warning.extension')}</span>
@@ -1913,17 +1917,13 @@ const Servers = {
     const errorbox = Utils.el('pterodactylerror');
     if (!enteredurl || !apikey) { errorbox.innerHTML = '<div class="error-msg">Fill all fields</div>'; return; }
 
-    if (!apikey.startsWith('ptlc_') && !apikey.startsWith('ptla_') && !apikey.startsWith('hydro_') && !apikey.startsWith('pacc_') && !apikey.startsWith('rtlc_')) {
-      errorbox.innerHTML = '<div class="error-msg">Enter a valid ptlc_, ptla_, hydro_, pacc_ or rtlc_ API key</div>';
-      return;
-    }
-
     Utils.el('modalBody').innerHTML = `<div class="loading"><div class="spinner"></div><div class="loading-text">${apikey.startsWith('ptla_') ? 'Connecting to panel...' : 'Fetching servers...'}</div></div>`;
 
     let panelurl = enteredurl;
     try {
       panelurl = this.normalizepanelurl(panelurl);
-      if (apikey.startsWith('ptla_')) {
+      const clonedAdminKey = this._cloneAdmin && this._cloneSourceId && apikey === `ctrlservers-secret:${this._cloneSourceId}`;
+      if (apikey.startsWith('ptla_') || clonedAdminKey) {
         await this.addpterodactyladmin(panelurl, apikey);
         return;
       }
@@ -1952,17 +1952,28 @@ const Servers = {
     try {
       host = new URL(normalizedurl).host;
     } catch (error) {}
-    this.list.push({
+    const cloneSourceId = /^ctrlservers-secret:(.+)$/.exec(apikey)?.[1];
+    const server = {
       id: Date.now() + Math.random(),
       type: 'Pterodactyl Admin',
       name: information.title || host,
       description: 'Pterodactyl panel administration',
       panelUrl: normalizedurl,
-      apiKey: apikey,
+      ...(cloneSourceId ? { secretId: `server_${crypto.randomUUID()}` } : { apiKey: apikey }),
       host,
       status: 'online'
-    });
-    this.save();
+    };
+    this.list.push(server);
+    if (cloneSourceId) {
+      try { await window.electronAPI.securestorecopyserversecret(cloneSourceId, server.secretId, normalizedurl); }
+      catch (error) {
+        this.list = this.list.filter(item => item !== server);
+        throw error;
+      }
+    }
+    this._cloneSourceId = null;
+    this._cloneAdmin = false;
+    await this.save();
     this.render();
     CTRLCloud.autosyncupload('add');
     Modal.close();
@@ -2045,7 +2056,8 @@ const Servers = {
       Modal.close();
       return;
     }
-    const encryptedApiKey = apiKey;
+    const cloneSourceId = /^ctrlservers-secret:(.+)$/.exec(apiKey)?.[1];
+    const clonedServers = [];
     for (const i of this._addselected) {
       const s = servers[i];
       if (!s) continue;
@@ -2053,13 +2065,13 @@ const Servers = {
       const remoteids = [serverid, s.attributes.uuid, s.attributes.identifier].filter(Boolean);
       if (this.list.some(item => item.panelUrl === panelUrl && remoteids.some(value => [item.uuid, item.identifier, item.serveruuid].includes(value)))) continue;
       const alloc = type === 'Calagopus' ? s.attributes.allocation : s.attributes.relationships?.allocations?.data?.[0]?.attributes;
-      this.list.push({
+      const importedServer = {
         id: Date.now() + Math.random(),
         type,
         name: s.attributes.name,
         description: s.attributes.description || '',
         panelUrl,
-        apiKey: encryptedApiKey,
+        ...(cloneSourceId ? { secretId: `server_${crypto.randomUUID()}` } : { apiKey }),
         uuid: serverid,
         identifier: type === 'Calagopus' ? s.attributes.identifier : serverid,
         serveruuid: type === 'Calagopus' ? undefined : s.attributes.uuid,
@@ -2071,9 +2083,21 @@ const Servers = {
         allocation: type === 'Calagopus' ? alloc : undefined,
         allocations: type === 'Calagopus' ? [] : (s.attributes.relationships?.allocations?.data || []).map(a => ({ id: a.attributes.id, ip: a.attributes.ip, port: a.attributes.port })),
         status: 'offline'
-      });
+      };
+      this.list.push(importedServer);
+      if (cloneSourceId) clonedServers.push(importedServer);
     }
-    this.save();
+    try {
+      for (const server of clonedServers) await window.electronAPI.securestorecopyserversecret(cloneSourceId, server.secretId, panelUrl);
+    } catch (error) {
+      const ids = new Set(clonedServers.map(server => server.secretId));
+      this.list = this.list.filter(server => !ids.has(server.secretId));
+      Modal.alert('Unable to clone server', error.message || String(error));
+      return;
+    }
+    this._cloneSourceId = null;
+    this._cloneAdmin = false;
+    await this.save();
     this.render();
     this.fetchallfromapi();
     CTRLCloud.autosyncupload('add');
@@ -2456,6 +2480,7 @@ const Servers = {
   exportlist() {
     Modal.open('Export servers', `
       <p class="modal-text">How would you like to export your servers?</p>
+      <p class="modal-text-sm">An unencrypted export contains API keys and private keys. Keep it private.</p>
       <div class="modal-actions">
         <button type="button" class="btn btn-secondary" data-modal-action="export-plain">Export without encryption</button>
         <button type="button" class="btn btn-primary" data-modal-action="export-encrypted">Encrypt export</button>
@@ -2491,16 +2516,8 @@ const Servers = {
     try {
       if (password !== undefined && !password) return;
       const data = await this.getexportdata();
-      let content = JSON.stringify(data, null, 2);
-      if (password !== undefined) content = JSON.stringify(await this.encryptlist(content, password), null, 2);
-      const blob = new Blob([content], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'ctrlservers-export.ctrlservers';
-      a.click();
-      URL.revokeObjectURL(url);
-      Modal.close();
+      const result = await window.electronAPI.securestoreexportfile(data, password || '');
+      if (!result?.canceled) Modal.close();
     } catch (e) {
       this.showexporterror('Unable to prepare the export. Reconnect the affected Pterodactyl server and try again.');
     }
@@ -2515,16 +2532,18 @@ const Servers = {
         return copy;
       }
       const copy = { ...server };
-      delete copy.apiKey;
-      delete copy.client_secret;
-      delete copy.password;
-      delete copy.privateKey;
+      for (const field of ['apiKey', 'api_key', 'key', 'client_secret', 'password', 'privateKey', 'passphrase']) delete copy[field];
       return copy;
     }));
     return {
       servers,
       folders: this.folders,
-      keychain: ServerKeychain.keys || []
+      keychain: (ServerKeychain.keys || []).map(key => {
+        const copy = { ...key };
+        delete copy.privateKey;
+        delete copy.passphrase;
+        return copy;
+      })
     };
   },
 
@@ -2587,7 +2606,14 @@ const Servers = {
       const file = input.files[0];
       if (!file) return;
       try {
-        const data = JSON.parse(await file.text());
+        const text = await file.text();
+        let data;
+        try { data = JSON.parse(text); }
+        catch (error) {
+          const trimmed = text.trim();
+          if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) throw error;
+          data = JSON.parse(`[${trimmed}]`);
+        }
         if (data.format === 'CTRLServers Encrypted Export' && data.algorithm === 'AES-256-GCM') {
           this.showdecryptimport(data);
           return;
@@ -2630,77 +2656,130 @@ const Servers = {
   },
 
   async applyimport(data) {
-    if (data.servers && Array.isArray(data.servers)) {
-            let added = 0;
-            const imported = [];
-            for (const s of data.servers) {
-              if (!this.list.find(x => x.uuid && x.uuid === s.uuid || x.id && x.id === s.id)) {
-                const importedServer = { ...s };
-                this.list.push(importedServer);
-                imported.push(importedServer);
-                added++;
-              }
-            }
-            if (data.folders && Array.isArray(data.folders)) {
-              for (const f of data.folders) {
-                if (!this.folders.includes(f)) this.folders.push(f);
-              }
-            }
-            let keysAdded = 0;
-            if (data.keychain && Array.isArray(data.keychain)) {
-              for (const k of data.keychain) {
-                if (!ServerKeychain.keys.find(x => x.name === k.name)) {
-                  ServerKeychain.keys.push(k);
-                  keysAdded++;
-                }
-              }
-            }
-            for (const s of imported) {
-              if (s.privateKey && !ServerKeychain.keys.find(k => k.privateKey === s.privateKey)) {
-                const keyName = s.name + ' Key';
-                if (!ServerKeychain.keys.find(k => k.name === keyName)) {
-                  ServerKeychain.keys.push({
-                    name: keyName,
-                    publicKey: '',
-                    privateKey: s.privateKey,
-                    createdAt: Date.now(),
-                    updatedAt: Date.now()
-                  });
-                  keysAdded++;
-                }
-              }
-            }
-            for (const s of imported) {
-              if (s.authType === 'key') {
-                if (s.privateKey) {
-                  const idx = ServerKeychain.keys.findIndex(k => k.privateKey === s.privateKey);
-                  if (idx !== -1) s.keyIndex = idx;
-                } else if (s.keyIndex !== undefined && ServerKeychain.keys[s.keyIndex]) {
-                  const oldKey = data.keychain && data.keychain[s.keyIndex];
-                  if (oldKey) {
-                    const newIdx = ServerKeychain.keys.findIndex(k => k.name === oldKey.name);
-                    if (newIdx !== -1) s.keyIndex = newIdx;
-                  }
-                }
-                delete s.privateKey;
-              }
-            }
-            if (keysAdded > 0) {
-              ServerKeychain.save();
-              ServerKeychain.renderall();
-            }
-            this.save();
-            this.render();
-            this.renderworkspaces();
-            this.fetchallfromapi();
-            let msg = `Added ${added} server(s)`;
-            if (keysAdded > 0) msg += `, ${keysAdded} key(s)`;
-            Modal.open('Import Complete', `
-              <p class="modal-text-center">${Utils.escape(msg)}</p>
-              <div class="modal-actions"><button type="button" class="btn btn-primary" data-modal-action="export-ok">OK</button></div>
-            `);
-    } else {
+    const sourceServers = Array.isArray(data) ? data : Array.isArray(data?.servers) ? data.servers : data?.type ? [data] : null;
+    if (!sourceServers) {
       this.showimporterror('This file does not contain a server list.');
+      return;
+    }
+
+    const incoming = sourceServers.filter(server => server && typeof server === 'object' && !Array.isArray(server)).map(source => {
+      const server = { ...source };
+      const type = String(server.type || 'Pterodactyl');
+      const panelUrl = server.panelUrl || server.panel_url || server.panel || server.url || '';
+      if (panelUrl) {
+        server.panelUrl = panelUrl;
+        if (type === 'PufferPanel') server.panel_url = panelUrl;
+      }
+      server.type = type;
+      if (type === 'Calagopus' && !server.uuid) server.uuid = server.identifier || server.serveruuid || '';
+      if (type === 'Calagopus' && !server.identifier) server.identifier = server.uuid || '';
+      if (type === 'Pterodactyl' || type === 'Pterodactyl Admin' || type === 'Calagopus') {
+        server.apiKey = server.apiKey || server.api_key || server.key || '';
+        delete server.api_key;
+        delete server.key;
+      }
+      if (type === 'Pterodactyl' || type === 'Pterodactyl Admin') {
+        server.uuid = server.uuid || server.identifier || server.serveruuid || server.serverUuid || '';
+        server.identifier = server.identifier || server.uuid;
+        server.serveruuid = server.serveruuid || server.serverUuid || server.uuid;
+      }
+      if (!server.apiKey || server.apiKey === 'safeStorage') delete server.apiKey;
+      if (server.feature_limits && !server.featurelimits) server.featurelimits = server.feature_limits;
+      if (!server.secretId && server.id != null) server.secretId = `server_${String(server.id)}`;
+      return server;
+    });
+
+    let added = 0;
+    const imported = [];
+    for (const server of incoming) {
+      const existing = this.list.find(current =>
+        (server.secretId && current.secretId === server.secretId) ||
+        (server.id != null && String(current.id) === String(server.id)) ||
+        (server.uuid && current.type === server.type &&
+          String(current.panelUrl || current.panel_url || '').replace(/\/+$/, '').toLowerCase() === String(server.panelUrl || server.panel_url || '').replace(/\/+$/, '').toLowerCase() &&
+          [current.uuid, current.identifier, current.serveruuid].some(id => String(id || '') === String(server.uuid)))
+      );
+      if (existing) {
+        const secretId = existing.secretId || server.secretId;
+        Object.assign(existing, server, { secretId });
+        imported.push(existing);
+      } else {
+        this.list.push(server);
+        imported.push(server);
+        added++;
+      }
+    }
+
+    if (Array.isArray(data?.folders)) {
+      for (const folder of data.folders) if (typeof folder === 'string' && !this.folders.includes(folder)) this.folders.push(folder);
+    }
+
+    const incomingKeys = Array.isArray(data?.keychain) ? data.keychain.filter(key => key && typeof key === 'object') : [];
+    for (const server of imported) {
+      if (server.authType === 'key' && server.privateKey && !incomingKeys.some(key => key.privateKey === server.privateKey)) {
+        incomingKeys.push({ name: `${server.name || 'Imported'} Key`, publicKey: '', privateKey: server.privateKey, createdAt: Date.now(), updatedAt: Date.now() });
+      }
+    }
+    for (const key of incomingKeys) if (!key.secretId) key.secretId = `key_${crypto.randomUUID()}`;
+    const keyIdMap = new Map();
+    let keysAdded = 0;
+    let keysUpdated = 0;
+    for (const key of incomingKeys) {
+      const existing = ServerKeychain.keys.find(current =>
+        (key.secretId && current.secretId === key.secretId) ||
+        (key.publicKey && current.publicKey === key.publicKey)
+      );
+      if (existing) {
+        const oldId = key.secretId;
+        if (!existing.secretId) existing.secretId = `key_${crypto.randomUUID()}`;
+        if (key.privateKey || key.passphrase) {
+          Object.assign(existing, key, { secretId: existing.secretId });
+          keysUpdated++;
+        }
+        if (oldId) keyIdMap.set(oldId, existing.secretId);
+      } else {
+        const importedKey = { ...key, secretId: key.secretId || `key_${crypto.randomUUID()}` };
+        ServerKeychain.keys.push(importedKey);
+        keyIdMap.set(key.secretId, importedKey.secretId);
+        keysAdded++;
+      }
+    }
+
+    for (const server of imported) {
+      if (server.keySecretId && keyIdMap.has(server.keySecretId)) server.keySecretId = keyIdMap.get(server.keySecretId);
+      if (server.privateKey && server.authType === 'key') {
+        const importedKey = incomingKeys.find(key => key.privateKey === server.privateKey);
+        if (importedKey?.secretId && keyIdMap.has(importedKey.secretId)) server.keySecretId = keyIdMap.get(importedKey.secretId);
+        else if (importedKey) {
+          const matchingKey = ServerKeychain.keys.find(key => key.privateKey === importedKey.privateKey || (key.name === importedKey.name && key.hasPrivateKey));
+          if (matchingKey) server.keySecretId = matchingKey.secretId;
+        }
+      }
+      if (server.authType === 'key' && Number.isInteger(server.keyIndex)) {
+        const original = incomingKeys[server.keyIndex];
+        if (original?.secretId && keyIdMap.has(original.secretId)) server.keySecretId = keyIdMap.get(original.secretId);
+      }
+      if (server.privateKey && server.authType === 'key') delete server.privateKey;
+    }
+
+    try {
+      if (keysAdded || keysUpdated) {
+        await ServerKeychain.save();
+        ServerKeychain.renderall();
+      }
+      await this.save();
+      this.render();
+      this.renderworkspaces();
+      this.fetchallfromapi();
+      const messages = [`Added ${added} server(s)`];
+      if (keysAdded) messages.push(`${keysAdded} key(s)`);
+      if (keysUpdated) messages.push(`restored ${keysUpdated} key(s)`);
+      Modal.open('Import Complete', `
+        <p class="modal-text-center">${Utils.escape(messages.join(', '))}</p>
+        <div class="modal-actions"><button type="button" class="btn btn-primary" data-modal-action="export-ok">OK</button></div>
+      `);
+    } catch (error) {
+      this.showimporterror(`Unable to save imported servers: ${error.message || error}`);
     }
   }
 };

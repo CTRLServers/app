@@ -236,6 +236,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   securestoreassertserver: (secretId) => ipcRenderer.invoke('secure-store-assert-server', secretId),
   securestorereclockserver: (secretId) => ipcRenderer.invoke('secure-store-relock-server', secretId),
   securestoreexportvault: (secretId) => ipcRenderer.invoke('secure-store-export-vault', secretId),
+  securestoreexportfile: (payload, password) => ipcRenderer.invoke('secure-store-export-file', payload, password),
+  securestorecopyserversecret: (sourceId, targetId, panelUrl) => ipcRenderer.invoke('secure-store-copy-server-secret', sourceId, targetId, panelUrl),
   securestoreimportvaults: (vaults) => ipcRenderer.invoke('secure-store-import-vaults', vaults),
   securestoredeletevaults: (servers, remainingServers) => ipcRenderer.invoke('secure-store-delete-vaults', servers, remainingServers),
   onservervaultexpired: (callback) => {

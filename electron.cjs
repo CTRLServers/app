@@ -7,7 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const { PERMISSION_DEFINITIONS, defaultpermissions, permissionfortool } = require('./mcp/permissions.cjs');
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.2.2';
 const GITHUB_REPO = 'CTRLServers/app';
 app.setAppUserModelId('com.ctrlservers.app');
 
@@ -1157,6 +1157,77 @@ ipcMain.handle('secure-store-export-vault', async (event, secretId) => {
   if (!isMainRenderer(event)) throw new Error('Unauthorized server-vault export.');
   const envelope = loadSecretStore().lockedServers[String(secretId || '')];
   return envelope ? { ...envelope } : null;
+});
+
+ipcMain.handle('secure-store-export-file', async (event, payload, password = '') => {
+  if (!isMainRenderer(event) || !payload || !Array.isArray(payload.servers) || !Array.isArray(payload.keychain)) throw new Error('Invalid server export request.');
+  if (typeof password !== 'string') throw new Error('Invalid export password.');
+  const store = loadSecretStore();
+  const fields = ['apiKey', 'client_secret', 'password', 'privateKey', 'passphrase'];
+  const pick = (value) => Object.fromEntries(fields.filter(field => typeof value?.[field] === 'string' && value[field]).map(field => [field, value[field]]));
+  const servers = payload.servers.map(server => {
+    const copy = { ...server };
+    if (server?.vaultProtected || server?.locked || server?.type === 'Locked') return copy;
+    const id = String(server?.secretId || '');
+    const unlocked = id ? getUnlockedServer(id) : null;
+    const secret = unlocked?.payload.secret || store.servers[id] || {};
+    for (const field of fields) {
+      if (copy[field] === 'safeStorage' || (typeof copy[field] === 'string' && copy[field].startsWith('ctrlservers-secret:'))) delete copy[field];
+    }
+    return { ...copy, ...pick(secret) };
+  });
+  const keychain = payload.keychain.map(key => {
+    const copy = { ...key };
+    const secret = store.keychain[String(key?.secretId || '')] || {};
+    for (const field of ['privateKey', 'passphrase']) {
+      if (copy[field] === 'safeStorage') delete copy[field];
+    }
+    return { ...copy, ...pick(secret) };
+  });
+  const data = { servers, folders: Array.isArray(payload.folders) ? payload.folders : [], keychain };
+  let output = JSON.stringify(data, null, 2);
+  if (password) {
+    const salt = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(12);
+    const iterations = 310000;
+    const key = await new Promise((resolve, reject) => crypto.pbkdf2(password, salt, iterations, 32, 'sha256', (error, derived) => error ? reject(error) : resolve(derived)));
+    let ciphertext;
+    try {
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      ciphertext = Buffer.concat([cipher.update(output, 'utf8'), cipher.final(), cipher.getAuthTag()]);
+    } finally { key.fill(0); }
+    output = JSON.stringify({
+      format: 'CTRLServers Encrypted Export', version: 1, algorithm: 'AES-256-GCM', kdf: 'PBKDF2-SHA-256', iterations,
+      salt: salt.toString('base64'), iv: iv.toString('base64'), ciphertext: ciphertext.toString('base64')
+    }, null, 2);
+  }
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export servers', defaultPath: 'ctrlservers-export.ctrlservers',
+    filters: [{ name: 'CTRLServers export', extensions: ['ctrlservers'] }]
+  });
+  if (result.canceled || !result.filePath) return { canceled: true };
+  fs.writeFileSync(result.filePath, output, { mode: 0o600 });
+  return { canceled: false, filePath: result.filePath };
+});
+
+ipcMain.handle('secure-store-copy-server-secret', async (event, sourceId, targetId, targetPanelUrl) => {
+  if (!isMainRenderer(event)) throw new Error('Unauthorized server credential copy.');
+  const from = String(sourceId || '');
+  const to = String(targetId || '');
+  if (!from || !to || from === to || from.length > 200 || to.length > 200) throw new Error('Invalid server credential copy.');
+  const target = new URL(String(targetPanelUrl || ''));
+  if (!['http:', 'https:'].includes(target.protocol)) throw new Error('Panel URL must use HTTP or HTTPS.');
+  const store = loadSecretStore();
+  if (store.servers[to] || store.lockedServers[to]) throw new Error('The cloned server already has saved credentials.');
+  const unlocked = getUnlockedServer(from);
+  if (store.lockedServers[from] && !unlocked) throw new Error('Unlock this server before cloning it.');
+  const secret = unlocked?.payload.secret || store.servers[from];
+  const origin = unlocked?.payload.origin || store.origins[from];
+  if (!secret?.apiKey || origin !== target.origin) throw new Error('The saved key can only be cloned to the same panel.');
+  store.servers[to] = { apiKey: secret.apiKey };
+  store.origins[to] = target.origin;
+  saveSecretStore();
+  return true;
 });
 
 ipcMain.handle('secure-store-import-vaults', async (event, vaults) => {

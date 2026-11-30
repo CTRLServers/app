@@ -298,18 +298,75 @@ const CTRLCloud = {
         return;
       }
       Modal.confirm(t('cloud.download_from_cloud'), t('cloud.download.confirm', { current: Servers.list.length, incoming: data.servers.length }), async () => {
-        Servers.list = data.servers;
-        ServerKeychain.keys = data.keychain || [];
-        Servers.folders = data.folders || [];
-        await Servers.save();
-        await ServerKeychain.save();
-        Servers.render();
-        Servers.renderworkspaces();
-        ServerKeychain.renderall();
-        this.syncdata = data;
-        this.rendsyncstats(data);
-        this.rendsyncservers(data);
-        Modal.alert(t('cloud.download.done_title'), t('cloud.download.done_message.' + this.pluralform(data.servers.length), { count: data.servers.length }));
+        try {
+          const currentServers = Servers.list;
+          const incomingServers = data.servers.map(source => {
+            const server = { ...source };
+            const type = server.type || server.panelkind || 'Pterodactyl';
+            const panelUrl = server.panelUrl || server.panel_url || server.panel || server.url || '';
+            const remoteId = server.uuid || server.identifier || server.serveruuid || '';
+            const existing = currentServers.find(current =>
+              (server.secretId && current.secretId === server.secretId) ||
+              (server.id != null && String(current.id) === String(server.id)) ||
+              (remoteId && current.type === type &&
+                String(current.panelUrl || current.panel_url || '').replace(/\/+$/, '').toLowerCase() === String(panelUrl).replace(/\/+$/, '').toLowerCase() &&
+                [current.uuid, current.identifier, current.serveruuid].some(id => String(id || '') === String(remoteId)))
+            );
+            server.type = type;
+            server.secretId = server.secretId || existing?.secretId || `server_${crypto.randomUUID()}`;
+            if (panelUrl) {
+              server.panelUrl = panelUrl;
+              if (type === 'PufferPanel') server.panel_url = panelUrl;
+            }
+            if (['Pterodactyl', 'Pterodactyl Admin', 'Calagopus'].includes(type)) {
+              const apiKey = server.apiKey || server.api_key || server.key;
+              if (apiKey && apiKey !== 'safeStorage') server.apiKey = apiKey;
+              else if (!apiKey && existing?.apiKey) server.apiKey = existing.apiKey;
+              else delete server.apiKey;
+              delete server.api_key;
+              delete server.key;
+            }
+            if (type === 'Calagopus') {
+              server.uuid = server.uuid || server.identifier || server.serveruuid || '';
+              server.identifier = server.identifier || server.uuid;
+              server.featurelimits = server.featurelimits || server.feature_limits || {};
+              server.allocation = server.allocation || server.allocations?.[0] || null;
+            }
+            if (type === 'Pterodactyl' || type === 'Pterodactyl Admin') {
+              server.uuid = server.uuid || server.identifier || server.serveruuid || server.serverUuid || '';
+              server.identifier = server.identifier || server.uuid;
+              server.serveruuid = server.serveruuid || server.serverUuid || server.uuid;
+              server.featurelimits = server.featurelimits || server.feature_limits || {};
+            }
+            if (type === 'PufferPanel') {
+              server.client_id = server.client_id || server.clientId || '';
+              server.client_secret = server.client_secret || '';
+              server.server_id = server.server_id || server.serverId || server.uuid || '';
+              server.server_key = server.server_key || `${panelUrl}|${server.server_id}`;
+              server.uuid = server.uuid || server.server_key;
+            }
+            return server;
+          });
+          Servers.list = incomingServers;
+          const mergedKeys = new Map(ServerKeychain.keys.map(key => [key.secretId, key]));
+          for (const key of Array.isArray(data.keychain) ? data.keychain : []) {
+            const existing = key.secretId ? mergedKeys.get(key.secretId) : null;
+            mergedKeys.set(key.secretId || `key_${crypto.randomUUID()}`, existing ? { ...existing, ...key } : key);
+          }
+          ServerKeychain.keys = [...mergedKeys.values()];
+          Servers.folders = data.folders || [];
+          await ServerKeychain.save();
+          await Servers.save();
+          Servers.render();
+          Servers.renderworkspaces();
+          ServerKeychain.renderall();
+          this.syncdata = data;
+          this.rendsyncstats(data);
+          this.rendsyncservers(data);
+          Modal.alert(t('cloud.download.done_title'), t('cloud.download.done_message.' + this.pluralform(data.servers.length), { count: data.servers.length }));
+        } catch (error) {
+          Modal.alert(t('cloud.download.failed_title'), error.message || String(error));
+        }
       });
     } catch (e) {
       Modal.alert(t('cloud.download.failed_title'), e.message);

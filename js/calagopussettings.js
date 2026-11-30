@@ -48,8 +48,14 @@ const calagopussettings = {
     if (banner) { banner.hidden = true; banner.innerHTML = ''; }
     if (Utils.el('consoleInput')) Utils.el('consoleInput').disabled = false;
     if (server?.type !== 'Calagopus') return;
-    const session = { server, base: server.panelUrl.replace(/\/+$/, ''), detail: null, user: null, config: null, revision: 0, sequence: 0, progress: null, pulls: new Map(), cancelling: false, busy: new Set(), warnings: [], events: [] };
+    const panelUrl = String(server.panelUrl || server.panel_url || server.panel || server.url || '').trim();
+    const session = { server, base: panelUrl.replace(/\/+$/, ''), detail: null, user: null, config: null, revision: 0, sequence: 0, progress: null, pulls: new Map(), cancelling: false, busy: new Set(), warnings: [], events: [] };
     this.session = session;
+    if (!session.base) {
+      session.error = 'This Calagopus server is missing its panel URL. Import it again with the panel address.';
+      this.updatebanner();
+      return;
+    }
     session.ready = this.initialize(session);
   },
 
